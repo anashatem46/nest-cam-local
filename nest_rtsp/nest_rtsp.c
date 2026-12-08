@@ -188,6 +188,8 @@ struct iav_yuv_info_ex {
 /* ---- Globals ---- */
 static volatile int g_running = 1;
 static volatile int g_snap_req = 1; /* capture initial snapshot right away */
+/* Periodic snapshot interval (--snapshot-interval seconds); 0 = on demand only. */
+static uint32_t g_snap_interval_ms = 5000;
 static void on_sig(int sig) { (void)sig; g_running = 0; }
 static void on_usr1(int sig) { (void)sig; g_snap_req = 1; }
 
@@ -469,8 +471,8 @@ static int base64_encode(const uint8_t *in, int len, char *out, int out_max) {
 enum { TRACK_VIDEO, TRACK_MIC, TRACK_SPEAKER, TRACK_COUNT };
 
 #define BACKCHANNEL_TAG "www.onvif.org/ver20/backchannel"
-#define TALK_BUFFER_SAMPLES (AUDIO_RTP_RATE / 5)
-#define TALK_IDLE_MS 700
+#define TALK_BUFFER_SAMPLES (AUDIO_RTP_RATE * 2 / 5)
+#define TALK_IDLE_MS (AUDIO_PLAYBACK_BUFFER_MS + 400)
 
 typedef struct {
     bool setup;
@@ -1228,16 +1230,25 @@ static void service_audio(uint32_t now) {
     static uint8_t mic[AUDIO_PACKET_SAMPLES];
     static size_t mic_len;
     static uint32_t mic_ts;
-    static uint32_t last_capture_ms;
+    static bool have_ts, need_resync;
+    const int max_packets = AUDIO_CAPTURE_BUFFER_MS * (AUDIO_RTP_RATE / 1000) / AUDIO_PACKET_SAMPLES;
 
     if (g_audio_caps & AUDIO_CAPTURE) {
-        for (int packet = 0; packet < 8; packet++) {
-            size_t n = audio_capture(mic + mic_len, sizeof(mic) - mic_len);
-            if (!n) break;
-            if (now - last_capture_ms >= 120) {
-                mic_ts = now * (AUDIO_RTP_RATE / 1000);
+        for (int packet = 0; packet < max_packets; packet++) {
+            bool overrun = false;
+            size_t n = audio_capture_ex(mic + mic_len, sizeof(mic) - mic_len, &overrun);
+            if (overrun) {
+                /* Sound was lost. Drop the partial packet so it is not spliced onto
+                 * post-recovery sound, and restart the clock when sound resumes. */
+                mic_len = 0;
+                need_resync = true;
             }
-            last_capture_ms = now;
+            if (!n) break;
+            if (!have_ts || need_resync) {
+                mic_ts = audio_rtp_clock(mic_ts, have_ts, need_resync, now);
+                have_ts = true;
+                need_resync = false;
+            }
             mic_len += n;
             if (mic_len != sizeof(mic)) continue;
             for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -1266,7 +1277,7 @@ static void read_talk_udp(rtsp_client_t *c, bool rtcp) {
     int fd = rtcp ? t->rtcp_fd : t->rtp_fd;
     uint16_t port = rtcp ? t->client_rtcp_port : t->peer.sin_port;
     uint8_t packet[CLIENT_BUF_SIZE];
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 32; i++) {
         struct sockaddr_in peer;
         socklen_t len = sizeof(peer);
         ssize_t n = recvfrom(fd, packet, sizeof(packet), MSG_DONTWAIT | MSG_TRUNC,
@@ -1977,9 +1988,14 @@ static void sample_preview(int fd, ae_state_t *ae, nv_state_t *nv,
         }
     }
 
-    /* On-demand (SIGUSR1) or periodic (~5s) live JPEG snapshot for ONVIF GetSnapshotUri */
-    if (g_snap_req || (update_ae && (ae->step_count % 15) == 0)) {
+    /* On-demand (SIGUSR1) or periodic live JPEG snapshot for ONVIF GetSnapshotUri.
+     * Software JPEG encoding blocks this single-threaded loop; use
+     * --snapshot-interval 0 to capture snapshots only on demand (plus initial boot). */
+    static uint32_t last_snap_ms;
+    uint32_t snap_now = mono_ms();
+    if (g_snap_req || (update_ae && g_snap_interval_ms && snap_now - last_snap_ms >= g_snap_interval_ms)) {
         g_snap_req = 0;
+        last_snap_ms = snap_now;
         if (nv12_save_jpeg("/tmp/snapshot.jpg.tmp", y, uv, (int)yuv.width, (int)yuv.height, (int)yuv.pitch)) {
             rename("/tmp/snapshot.jpg.tmp", "/tmp/snapshot.jpg");
         }
@@ -2443,6 +2459,19 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-slow-shutter") == 0) slow_shutter = false;
         else if (strcmp(argv[i], "--mic") == 0) audio_requested |= AUDIO_CAPTURE;
         else if (strcmp(argv[i], "--speaker") == 0) audio_requested |= AUDIO_PLAYBACK;
+        else if (strcmp(argv[i], "--snapshot-interval") == 0 && i + 1 < argc) {
+            long s = strtol(argv[++i], NULL, 10);
+            if (s <= 0) g_snap_interval_ms = 0;
+            else if (s > 86400) g_snap_interval_ms = 86400u * 1000u;
+            else g_snap_interval_ms = (uint32_t)s * 1000u;
+        }
+        else if (strcmp(argv[i], "--mic-channel") == 0 && i + 1 < argc) {
+            const char *mc = argv[++i];
+            if (strcmp(mc, "left") == 0) audio_set_mic_channel(MIC_CH_LEFT);
+            else if (strcmp(mc, "right") == 0) audio_set_mic_channel(MIC_CH_RIGHT);
+            else if (strcmp(mc, "mix") == 0) audio_set_mic_channel(MIC_CH_MIX);
+            else audio_set_mic_channel(MIC_CH_AUTO);
+        }
         else if (strcmp(argv[i], "--nv") == 0 && i + 1 < argc) {
             const char *m = argv[++i];
             if (strcmp(m, "on") == 0) nv_mode = NV_MODE_ON;
@@ -2592,6 +2621,8 @@ int main(int argc, char **argv) {
 
     if (ioctl(fd, IAV_IOC_START_ENCODE_EX, 1) < 0) {
         perror("IAV_IOC_START_ENCODE_EX");
+        if (g_audio_caps) audio_close();
+        close(fd);
         return 1;
     }
 
@@ -2611,6 +2642,11 @@ int main(int argc, char **argv) {
     if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
         listen(srv_fd, 8) < 0) {
         perror("bind/listen RTSP");
+        if (srv_fd >= 0) close(srv_fd);
+        ioctl(fd, IAV_IOC_STOP_ENCODE_EX, 1);
+        ioctl(fd, IAV_IOC_ENTER_IDLE, 0);
+        if (g_audio_caps) audio_close();
+        close(fd);
         return 1;
     }
 
@@ -2657,14 +2693,18 @@ int main(int argc, char **argv) {
     }
 
     fprintf(stderr, "[nest_rtsp] shutting down...\n");
-    nv_shutdown(&nv);
+    signal(SIGALRM, SIG_DFL);
+    alarm(5);
     for (int i = 0; i < MAX_CLIENTS; i++) client_close(&g_clients[i]);
-    audio_close();
-    unlink(NEST_AUDIO_STATUS);
-    unlink(NEST_MOTION_PATH);
     close(srv_fd);
+    /* Reverse startup order: stop DSP encoding and enter IDLE before closing ALSA/I2S clocks. */
     ioctl(fd, IAV_IOC_STOP_ENCODE_EX, 1);
     ioctl(fd, IAV_IOC_ENTER_IDLE, 0);
+    audio_close();
+    nv_shutdown(&nv);
+    unlink(NEST_AUDIO_STATUS);
+    unlink(NEST_MOTION_PATH);
     close(fd);
+    alarm(0);
     return 0;
 }

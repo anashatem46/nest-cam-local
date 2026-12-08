@@ -46,21 +46,77 @@ while true; do
       continue
     fi
   fi
+  AUDIO_MODE="$(cat /mnt/dropcam/audio.mode 2>/dev/null || true)"
   set --
-  case "$(cat /mnt/dropcam/audio.mode 2>/dev/null)" in
+  case "$AUDIO_MODE" in
     mic) set -- --mic ;;
     speaker) set -- --speaker ;;
     two-way) set -- --mic --speaker ;;
   esac
-  # Load user-specific orientation/bitrate overrides if present (preserved across updates).
+  # Load user-specific orientation/bitrate/audio overrides if present (preserved across updates).
   MIRROR_MODE=3
   MAX_BITRATE=2200000
   MIN_BITRATE=600000
+  SNAPSHOT_INTERVAL=0
+  SPEAKER_VOLUME=""
+  WM8974_CAPTURE_PROFILE=default
   EXTRA_RTSP_ARGS=""
+
+  # Configure WM8974 default mixer on Indoor hwver 4 before sourcing camera.conf so
+  # either SPEAKER_VOLUME=... or direct amixer overrides in camera.conf take precedence.
+  # Boot defaults attenuate speaker playback by -40 dB (PCM=215, Speaker=37).
+  IS_HWVER4=0
+  if [ "$(cat /mnt/dropcam/hwver 2>/dev/null)" = "4" ] && command -v amixer >/dev/null 2>&1; then
+    IS_HWVER4=1
+    if [ -s /tmp/wm8974-boot.state ] && [ -x /usr/sbin/alsactl ]; then
+      /usr/sbin/alsactl -f /tmp/wm8974-boot.state restore 0 2>/dev/null || true
+    fi
+    case "$AUDIO_MODE" in
+      speaker|two-way)
+        if [ ! -s /tmp/wm8974-boot.state ] && [ -x /usr/sbin/alsactl ]; then
+          /usr/sbin/alsactl -f /tmp/wm8974-boot.state store 0 2>/dev/null || true
+        fi
+        amixer -q -c 0 cset "name='Speaker Playback ZC Switch'" on 2>/dev/null || true
+        amixer -q -c 0 cset "name='PCM Volume'" 255 2>/dev/null || true
+        amixer -q -c 0 cset "name='Speaker Playback Volume'" 57 2>/dev/null || true
+        amixer -q -c 0 cset "name='Speaker Playback Switch'" on 2>/dev/null || true
+        amixer -q -c 0 cset "name='Speaker Mixer PCM Playback Switch'" on 2>/dev/null || true
+        ;;
+    esac
+  fi
+
   if [ -f /mnt/dropcam/camera.conf ]; then
     . /mnt/dropcam/camera.conf
   fi
+
+  if [ "$IS_HWVER4" = "1" ]; then
+    case "$AUDIO_MODE" in
+      speaker|two-way)
+        if [ -n "$SPEAKER_VOLUME" ]; then
+          amixer -q -c 0 cset "name='Speaker Playback Volume'" "$SPEAKER_VOLUME" 2>/dev/null || true
+        fi
+        ;;
+    esac
+    case "$AUDIO_MODE:$WM8974_CAPTURE_PROFILE" in
+      mic:clean|two-way:clean)
+        if [ ! -s /tmp/wm8974-boot.state ] && [ -x /usr/sbin/alsactl ]; then
+          /usr/sbin/alsactl -f /tmp/wm8974-boot.state store 0 2>/dev/null || true
+        fi
+        amixer -q -c 0 cset "name='Input PGA Aux Switch'" off 2>/dev/null || true
+        amixer -q -c 0 cset "name='Boost Mixer Aux Switch'" off 2>/dev/null || true
+        amixer -q -c 0 cset "name='Input PGA MicN Switch'" on 2>/dev/null || true
+        amixer -q -c 0 cset "name='Input PGA MicP Switch'" on 2>/dev/null || true
+        amixer -q -c 0 cset "name='Capture Boost(+20dB)'" on 2>/dev/null || true
+        amixer -q -c 0 cset "name='Capture PGA ZC Switch'" on 2>/dev/null || true
+        amixer -q -c 0 cset "name='Capture PGA Volume'" 16 2>/dev/null || true
+        amixer -q -c 0 cset "name='ALC Capture Max Gain'" 4 2>/dev/null || true
+        amixer -q -c 0 cset "name='ALC Capture Target'" 11 2>/dev/null || true
+        ;;
+    esac
+  fi
+
   # ABR scales MIN_BITRATE..MAX_BITRATE with Wi-Fi headroom.
-  /mnt/dropcam/nest_rtsp -w 1920 -h 1080 -b "$MAX_BITRATE" --min-bitrate "$MIN_BITRATE" -p 554 -m "$MIRROR_MODE" $EXTRA_RTSP_ARGS "$@" >/dev/null 2>&1
+  # SNAPSHOT_INTERVAL=0 disables periodic 5 s software JPEG stalls while keeping on-demand SIGUSR1 snapshots.
+  /mnt/dropcam/nest_rtsp -w 1920 -h 1080 -b "$MAX_BITRATE" --min-bitrate "$MIN_BITRATE" -p 554 -m "$MIRROR_MODE" --snapshot-interval "$SNAPSHOT_INTERVAL" $EXTRA_RTSP_ARGS "$@" >/dev/null 2>&1
   sleep 2
 done

@@ -6,6 +6,7 @@
 #ifndef NV12_JPEG_H
 #define NV12_JPEG_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -198,16 +199,23 @@ static void j_encode_block(jpeg_wr_t *w, const int16_t in[64], const uint8_t qta
         }
     }
 
-    /* Col 1D DCT + Quantize: shift right 16 (total shift 26 = 13+13) */
+    /* Col 1D DCT + Quantize: shift right 16 (total shift 26 = 13+13).
+     * ARMv6 lacks hardware integer division; skip software __aeabi_idiv for
+     * coefficients strictly inside (-q*2^15, +q*2^15), which quantize identically to 0. */
     for (int u = 0; u < 8; u++) {
         for (int v = 0; v < 8; v++) {
             const int32_t *c = j_dct_cos[v];
             int32_t s = tmp[0*8+u]*c[0] + tmp[1*8+u]*c[1] + tmp[2*8+u]*c[2] + tmp[3*8+u]*c[3]
                       + tmp[4*8+u]*c[4] + tmp[5*8+u]*c[5] + tmp[6*8+u]*c[6] + tmp[7*8+u]*c[7];
             int32_t q = qtab[v * 8 + u];
-            int32_t val = (s >= 0) ? ((s + (q << 15)) / (q << 16))
-                                   : -((-s + (q << 15)) / (q << 16));
-            coef[v * 8 + u] = (int16_t)val;
+            int32_t half_q = q << 15;
+            if (s < half_q && s > -half_q) {
+                coef[v * 8 + u] = 0;
+            } else {
+                int32_t val = (s >= 0) ? ((s + half_q) / (q << 16))
+                                       : -((-s + half_q) / (q << 16));
+                coef[v * 8 + u] = (int16_t)val;
+            }
         }
     }
 
@@ -311,17 +319,45 @@ static bool nv12_save_jpeg(const char *path, const uint8_t *y_plane, const uint8
     jw_byte(&w, 0); jw_byte(&w, 63); jw_byte(&w, 0);
 
     int prev_y = 0, prev_cb = 0, prev_cr = 0;
-    int16_t blk[64];
+    int16_t blk[64], blk_cb[64], blk_cr[64];
+
+    /* Burst-copy each 16-row MCU strip from uncached Ambarella MAP_DSP DMA memory
+     * into cached BSS before 8x8 block extraction so ARM1176 uses 32-byte ldmia bursts. */
+    #define JPEG_STRIP_MAX_W 2048
+    static uint8_t j_y_strip[16][JPEG_STRIP_MAX_W];
+    static uint8_t j_uv_strip[8][JPEG_STRIP_MAX_W];
+    const bool use_strip = (width <= JPEG_STRIP_MAX_W);
 
     for (int my = 0; my < height; my += 16) {
+        if (use_strip) {
+            for (int r = 0; r < 16; r++) {
+                int sy = my + r;
+                if (sy >= height) sy = height - 1;
+                memcpy(j_y_strip[r], y_plane + (size_t)sy * (size_t)pitch, (size_t)width);
+            }
+            if (uv_plane) {
+                int chroma_h = height / 2;
+                for (int r = 0; r < 8; r++) {
+                    int sy = (my / 2) + r;
+                    if (sy >= chroma_h) sy = chroma_h - 1;
+                    memcpy(j_uv_strip[r], uv_plane + (size_t)sy * (size_t)pitch, (size_t)width);
+                }
+            }
+        }
+
         for (int mx = 0; mx < width; mx += 16) {
             /* 4 Y blocks (TL, TR, BL, BR) */
             for (int by = 0; by < 2; by++) {
                 for (int bx = 0; bx < 2; bx++) {
                     for (int r = 0; r < 8; r++) {
-                        int sy = my + by * 8 + r;
-                        if (sy >= height) sy = height - 1;
-                        const uint8_t *row = y_plane + sy * pitch;
+                        const uint8_t *row;
+                        if (use_strip) {
+                            row = j_y_strip[by * 8 + r];
+                        } else {
+                            int sy = my + by * 8 + r;
+                            if (sy >= height) sy = height - 1;
+                            row = y_plane + (size_t)sy * (size_t)pitch;
+                        }
                         for (int c = 0; c < 8; c++) {
                             int sx = mx + bx * 8 + c;
                             if (sx >= width) sx = width - 1;
@@ -331,33 +367,37 @@ static bool nv12_save_jpeg(const char *path, const uint8_t *y_plane, const uint8
                     j_encode_block(&w, blk, j_qtab_y, &g_ht_dcy, &g_ht_acy, &prev_y);
                 }
             }
-            /* Cb (U) block */
+            /* Single-pass Cb (U) & Cr (V) deinterleave */
+            int chroma_w = width / 2;
+            int chroma_h = height / 2;
             for (int r = 0; r < 8; r++) {
-                int sy = (my / 2) + r;
-                if (sy >= height / 2) sy = (height / 2) - 1;
-                const uint8_t *uvrow = uv_plane ? (uv_plane + sy * pitch) : NULL;
+                const uint8_t *uvrow = NULL;
+                if (uv_plane) {
+                    if (use_strip) {
+                        uvrow = j_uv_strip[r];
+                    } else {
+                        int sy = (my / 2) + r;
+                        if (sy >= chroma_h) sy = chroma_h - 1;
+                        uvrow = uv_plane + (size_t)sy * (size_t)pitch;
+                    }
+                }
                 for (int c = 0; c < 8; c++) {
                     int sx = (mx / 2) + c;
-                    if (sx >= width / 2) sx = (width / 2) - 1;
-                    blk[r * 8 + c] = uvrow ? ((int16_t)uvrow[sx * 2] - 128) : 0;
+                    if (sx >= chroma_w) sx = chroma_w - 1;
+                    if (uvrow) {
+                        blk_cb[r * 8 + c] = (int16_t)uvrow[sx * 2] - 128;
+                        blk_cr[r * 8 + c] = (int16_t)uvrow[sx * 2 + 1] - 128;
+                    } else {
+                        blk_cb[r * 8 + c] = 0;
+                        blk_cr[r * 8 + c] = 0;
+                    }
                 }
             }
-            j_encode_block(&w, blk, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cb);
-
-            /* Cr (V) block */
-            for (int r = 0; r < 8; r++) {
-                int sy = (my / 2) + r;
-                if (sy >= height / 2) sy = (height / 2) - 1;
-                const uint8_t *uvrow = uv_plane ? (uv_plane + sy * pitch) : NULL;
-                for (int c = 0; c < 8; c++) {
-                    int sx = (mx / 2) + c;
-                    if (sx >= width / 2) sx = (width / 2) - 1;
-                    blk[r * 8 + c] = uvrow ? ((int16_t)uvrow[sx * 2 + 1] - 128) : 0;
-                }
-            }
-            j_encode_block(&w, blk, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cr);
+            j_encode_block(&w, blk_cb, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cb);
+            j_encode_block(&w, blk_cr, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cr);
         }
     }
+    #undef JPEG_STRIP_MAX_W
 
     jw_bits_pad(&w);
     jw_u16(&w, 0xffd9); /* EOI */

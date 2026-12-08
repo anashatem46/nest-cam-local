@@ -12,5 +12,13 @@ MIRROR_MODE=3
 MAX_BITRATE=2200000
 MIN_BITRATE=600000
 
-# Optional extra CLI flags passed to nest_rtsp (e.g. "--no-abr" or "--nv auto")
+# Periodic JPEG snapshot interval in seconds (0 = on-demand via SIGUSR1 + initial boot snapshot,
+# eliminating periodic 5 s software JPEG CPU/audio stalls; 5 = legacy periodic behavior).
+SNAPSHOT_INTERVAL=0
+
+# Indoor (hwver 4, WM8974) speaker playback volume (0..63; 57 = 0 dB, 54 = -3 dB stock default)
+# Applied automatically when /mnt/dropcam/audio.mode is "speaker" or "two-way".
+SPEAKER_VOLUME=57
+
+# Optional extra CLI flags passed to nest_rtsp (e.g. "--no-abr", "--nv auto", "--mic-channel left")
 EXTRA_RTSP_ARGS=""
