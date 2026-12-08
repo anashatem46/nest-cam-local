@@ -22,12 +22,21 @@ void audio_set_mic_channel(mic_channel_t mode);
 mic_channel_t audio_get_mic_channel(void);
 int audio_open(int requested);
 void audio_close(void);
+size_t audio_capture(uint8_t *packet, size_t samples);
 /* Sets *overrun when the ALSA capture buffer overran (samples were lost). */
-size_t audio_capture(uint8_t *packet, size_t samples, bool *overrun);
+size_t audio_capture_ex(uint8_t *packet, size_t samples, bool *overrun);
 
-/* Mic sound the ALSA capture buffer holds while the main loop is busy elsewhere. */
-#define AUDIO_CAPTURE_BUFFER_MS 2000
-#define AUDIO_CAPTURE_PERIOD_MS 20
+/* Mic sound the ALSA capture buffer holds while the main loop is busy elsewhere.
+ * 2000 ms (100 x 20 ms periods) absorbs both 1 s IDR Wi-Fi stalls and full-frame
+ * on-demand JPEG encodes within ambarella_pcm's 128-period (2560 ms) hardware limit. */
+#define AUDIO_CAPTURE_BUFFER_MS  2000
+#define AUDIO_CAPTURE_PERIOD_MS  20
+
+/* Speaker playback ring buffer in 20 ms periods + 80 ms start threshold + 5 ms onset ramp. */
+#define AUDIO_PLAYBACK_BUFFER_MS 800
+#define AUDIO_PLAYBACK_PERIOD_MS 20
+#define AUDIO_PLAYBACK_START_MS  80
+#define AUDIO_RAMP_SAMPLES       40
 
 /* RTP clock for the next mic packet. The clock advances by exactly one packet of
  * samples per packet sent, so sound buffered during a stalled loop keeps its place

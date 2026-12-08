@@ -1,6 +1,6 @@
 # Handover — Nest Cam Local (`192.168.1.15`)
 
-Updated: 2026-12-08 UTC
+Updated: 2026-12-08 UTC (Post-`@jadn123` Patch Integration & Offline Verification)
 
 ---
 
@@ -47,12 +47,39 @@ Updated: 2026-12-08 UTC
   - Physical A/V lip-sync offset (RTCP SR mapping skew is `+28 ms` median, but no physical clap/flash cue has been measured).
   - Outdoor (`hwver 5`) GPIO 42 and channel mapping (keep GPIO 42 startup fix strictly gated to `hwver 4` + `board_bt_reset_gpio_id = 42`).
 
-## 3. Next Development Phase (Ready After Baseline Rollback Confirmation)
+## 3. Integrated `@jadn123` Audio & Snapshot Enhancement Candidate (Built & Verified Offline — Awaiting Deployment Approval)
 
-Full design and review of community patches (`issuecomment-7490947472`, `issuecomment-7492049299`) are documented in [AUDIO_INVESTIGATION.md](AUDIO_INVESTIGATION.md#review-of-community-improvements--next-development-phase-plan):
-1. **Permanent `hwver 4` GPIO 42 boot init** in `local_start.sh` before `init.sh --ar0330` and `nest_rtsp` (gated on `hwver=4` and `board_bt_reset_gpio_id=42`; zero `killall nest_rtsp`).
-2. **Left-channel microphone selection** (`pcm[i * 2]`, recovering `+6.02 dB` SNR on `hwver 4`).
-3. **2.0 s (`2000 ms`) ALSA capture ring buffer** in `20 ms` (`160`-frame) `snd_pcm_hw_params` periods (upgraded from community `1000 ms`, which is smaller than our measured `1,357–1,463 ms` snapshot stalls; well within `ambarella_pcm.c`'s `128`-period / `2,560 ms` hardware limit) + explicit `-EPIPE` overrun-driven `mic_ts` resync so buffered samples keep exact `+160` RTP timestamp continuity.
-4. **On-demand JPEG snapshots (`--snapshot-interval 0`)** + cached MCU row-strip reads in `nv12_jpeg.h` (100% compatible with `6 Hz` `/tmp/nest_motion.state` ONVIF Push/Pull motion events while cutting on-demand `SIGUSR1` snapshot encode stalls).
-5. **Speaker playback buffering & quality**: `600–800 ms` ALSA playback buffer (`20 ms` periods, `80–100 ms` start threshold, `400 ms` queue), `5 ms` (`40`-sample) onset ramp-in to eliminate the startup pop, and controlled speaker mixer gain (`PCM 255`, `Speaker 54–57`) active only when `--speaker` is enabled.
-6. **IAV shutdown ordering**: stop encoding before `audio_close()` on shutdown and avoid unnecessary encoder restarts. Keep production `audio.mode = off` and do not modify source or camera files until the cold-boot rollback baseline is confirmed and changes are approved.
+Full review of GitHub Issue #6 (`issuecomment-7490947472`, `issuecomment-7492049299`, `issuecomment-7499628986`; upstream `hcampbell98/nest-cam-local` still at `d4480ec` / `1.2.1-local`) and implementation details are documented in [AUDIO_INVESTIGATION.md](AUDIO_INVESTIGATION.md#december-8-2026--offline-integration-of-jadn123-patches--indoor-hwver-4-enhancements).
+
+- **Git repository & checkpoints** (initialized in `/Users/aanshatem/nest-cam-local-main`):
+  - Pre-integration backup: [backups/before-jadn123-integration/](backups/before-jadn123-integration/) (`35` files verified via [SHA256SUMS](backups/before-jadn123-integration/SHA256SUMS))
+  - Tag `deployed-camera-src` (`e1e6d05`): exact source matching the currently deployed `/mnt/dropcam/nest_rtsp` (`2e11500f…`), `/mnt/dropcam/nest_onvif` (`b67f6cf3…`), and staged `local_start.sh`
+  - Tag `pre-jadn123-task` / branch `main` (`b7dab68`): pre-session working tree checkpoint
+  - Active feature branch: `feat/jadn123-indoor-audio-patches`
+  - Extracted `@jadn123` upstream patches preserved in [workspace/jadn123-patches/](workspace/jadn123-patches/)
+- **Implemented & integrated changes** (6 tracked source files modified; zero changes to `nest_onvif/`):
+  1. **Hardware-gated GPIO 42 BT reset (`local_start.sh`)**: Preserved existing boot-time assertion holding GPIO 42 (`BT_RST_L`) low before `init.sh --ar0330` and `nest_rtsp` strictly when `hwver=4`, `board_bt_reset_gpio_id=42`, `active_low=0`, and `! pidof nest_rtsp` (`hwver 5` untouched; zero `killall nest_rtsp`).
+  2. **Hardware-gated WM8974 mixer initialization (`local_start.sh`, `examples/camera.conf.example`, `workspace/hwver4_audio_mixer.sh`)**: When `hwver=4` and `audio.mode` is `speaker` or `two-way`, saves boot ALSA state once to `/tmp/wm8974-boot.state` and configures `PCM Volume=255` (`0 dB`), `Speaker Playback Volume=${SPEAKER_VOLUME:-57}` (`0 dB`), `Speaker Playback ZC Switch=on`, `Speaker Playback Switch=on`, and `Speaker Mixer PCM Playback Switch=on`; restores `/tmp/wm8974-boot.state` automatically if switched to `off`/`mic`; supports optional `WM8974_CAPTURE_PROFILE=clean` in `camera.conf`.
+  3. **Microphone active-channel selection (`nest_rtsp/nest_audio.h`, `nest_rtsp/nest_audio.c`, `nest_rtsp/nest_rtsp.c`)**: Selects `MIC_CH_LEFT` (`pcm[i * 2]`) automatically on `hwver=4` (recovering `+6.02 dB` SNR lost to `(L+R)/2` stereo averaging where `R=0`), with packet-level zero-crossing-safe active-slot auto-detection on other revisions and CLI `--mic-channel left|right|mix|auto`. Preserves 2-argument `audio_capture()` API compatibility alongside `audio_capture_ex(..., &overrun)`.
+  4. **2.0 s (`2000 ms`) ALSA capture buffer + sample-accurate RTP clock (`nest_rtsp/nest_audio.h`, `nest_rtsp/nest_audio.c`, `nest_rtsp/nest_rtsp.c`)**: Integrates `@jadn123` Patch 2 using `snd_pcm_hw_params_*` with `20 ms` (`160`-frame) periods, upgraded from `1000 ms` to `2000 ms` (`100` periods = `64,000` bytes, within `ambarella_pcm`'s `128`-period / `2560 ms` limit) to absorb `831–1,463 ms` full-frame snapshot stalls and `120–308 ms` 1 s IDR Wi-Fi bursts; advances `mic_ts` strictly by `+160` across buffered packets and resyncs only on stream start or actual `-EPIPE`/`-ESTRPIPE` overrun (dropping partial pre-overrun fragments).
+  5. **On-demand JPEG snapshots (`--snapshot-interval`) + `nv12_jpeg.h` optimization (`nest_rtsp/nest_rtsp.c`, `nest_rtsp/nv12_jpeg.h`, `local_start.sh`)**: Integrates `@jadn123` Patch 1 (`--snapshot-interval SECONDS`, `SNAPSHOT_INTERVAL=0` default in `local_start.sh` so snapshots run once at boot via `g_snap_req=1` and on-demand via `SIGUSR1` from `nest_onvif` `/snapshot.jpg`, keeping `6 Hz` `/tmp/nest_motion.state` ONVIF Push/Pull motion detection completely unaffected). Optimizes `nv12_save_jpeg()` with 16-row cached BSS strip `memcpy` bursts from uncached `MAP_DSP` YUV, single-pass `Cb`/`Cr` deinterleave, and bit-exact fast-zero bypass before software `__aeabi_idiv` on ARM1176 (`100%` SHA-256 bit-identical JPEG output).
+  6. **Speaker playback buffering, onset pop ramp & IAV shutdown ordering (`nest_rtsp/nest_audio.h`, `nest_rtsp/nest_audio.c`, `nest_rtsp/nest_rtsp.c`)**: Configures playback via `snd_pcm_hw_params_*` with `20 ms` periods, `800 ms` (`6,400`-frame) ALSA buffer, and `80 ms` (`640`-frame) start threshold; expands userspace `TALK_BUFFER_SAMPLES` to `3,200` (`400 ms`), `TALK_IDLE_MS` to `1,200 ms`, and UDP drain batch to `32` packets; adds a `5 ms` (`40`-sample) linear ramp-in on playback start/recovery to suppress onset clicks; reverses shutdown order (`IAV_IOC_STOP_ENCODE_EX` -> `IAV_IOC_ENTER_IDLE` **before** `audio_close()`, guarded by `alarm(5)`).
+- **Candidate build artifacts & checksums** ([workspace/jadn123-candidate/SHA256SUMS](workspace/jadn123-candidate/SHA256SUMS)):
+  - `workspace/jadn123-candidate/nest_rtsp`: `67,312` bytes, SHA-256 `679a63357430b6f42741ac31bc3e499ebdf2f078e2a4dde25985ea836c8bb027`
+    - ELF/ABI verified: `ARM`, `Version5 EABI, soft-float ABI`, `Tag_CPU_arch: v6`, `/lib/ld-linux.so.3`, `NEEDED: [libasound.so.2, libc.so.6]`, strictly `GLIBC_2.4` and `GLIBC_2.7` (`<= 2.13`), `0` warnings under `-Wall -Wextra -Werror`
+  - `workspace/jadn123-candidate/local_start.sh` (generic / Camera 2 / upstream): `2,670` bytes, SHA-256 `84b7f520741cdb5ad01b568489900c0e97008852e96b1ef02a842066500bde2b`
+  - `workspace/jadn123-candidate/local_start.camera1.sh` (preserves Camera 1 green LED `lp5521:channel1`): `2,772` bytes, SHA-256 `84f4cbce4b774083a166356147d08539e82d1d41a4deba8a629f203c81a4657d`
+  - `workspace/jadn123-candidate/hwver4_audio_mixer.sh`: `4,722` bytes, SHA-256 `4d1346a018e108864ac448ad871f4848e98b24b9c8707d3862a452607390e173`
+  - Reusable cached Docker cross-toolchain image: `nest-armv6-toolchain:bookworm` (`sha256:6f977f778f3b38903b174936b58e35689e225debd62bc52917502e7f15286fe3`)
+- **Offline verification results (100% passing; neither physical camera touched)**:
+  - Native macOS host suites: `test_digest.py` (all ~85 assertions), `test_setup_connections.py`, `test_onvif_push.py` (`12/12`), `test_audio_ch1_channel.py` (`+6.02 dB` on real 8 kHz capture), `test_audio_ch2_gain_hiss.py` (`47` WM8974 controls), `test_audio_ch3_buffering.py` (`11 -> 1` RTP jumps), `test_patches_regression.py` (`5/5` suites), and `test_deploy_rollback_plan.py` (Camera 1 + Camera 2 stage/verify/rollback).
+  - QEMU ARM1176 (`qemu-arm -cpu arm1176 -L /camera-rootfs -E LD_BIND_NOW=1`): dynamic linker smoke test, `test_patches_regression.py` (`Suites 1–4` compiled for ARMv6 against camera `libc-2.13.so`), `test_onvif_push.py` (`12/12`), and full stripped production-binary E2E (`63` H.264 pkts, `36` PCMU mic pkts with `0` RTP jumps across live ONVIF `SIGUSR1` `/snapshot.jpg`, `1,600` ramped speaker frames, shutdown order `STOP_ENCODE -> ENTER_IDLE -> ALSA_CLOSE_CAP -> ALSA_CLOSE_PLAY -> CLOSE_IAV`).
+  - Local `go2rtc 1.10.0` (`e220416`) integration test against QEMU ARM1176 candidate: negotiated `['video, recvonly, H264', 'audio, recvonly, PCMU/8000', 'audio, sendonly, PCMU/8000']`, relayed `33` H.264 + `20` PCMU mic packets, and delivered `4,000` two-way backchannel speaker frames into ARMv6 `nest_rtsp`.
+- **Exact next steps (for owner / future agent)**:
+  1. **Obtain explicit owner approval** before connecting to `192.168.1.15` (Camera 1). Keep Camera 2 completely untouched as reference until Camera 1 live validation succeeds.
+  2. Run `bash workspace/deploy-jadn123-patches.sh status root@192.168.1.15` to confirm current baseline (`nest_rtsp` `2e11500f…`, `nest_onvif` `b67f6cf3…`, `camera.conf` `b564cb76…`), then run `bash workspace/deploy-jadn123-patches.sh stage root@192.168.1.15` (automatically preserves `.before-jadn123` backups on `/mnt/dropcam` and Camera 1's green LED without killing the running encoder).
+  3. Have the owner perform **one cold power cycle** on Camera 1, then run `bash workspace/deploy-jadn123-patches.sh verify root@192.168.1.15` and validate live:
+     - `30–60 s` RTSP video + microphone capture (`0` periodic 5 s dropouts, `0` 1 s IDR dropouts, `+6 dB` clearer mic level, continuous `+160` RTP timestamps even while requesting `http://192.168.1.15/snapshot.jpg`).
+     - Two-way audio talkback via `go2rtc` / Home Assistant (audible speaker output at boot without manual `amixer`, reduced onset pop, zero underruns across 1080p streaming).
+     - Concurrent HiLook DVR video/audio + ONVIF Push motion notifications (`MotionAlarm=true/false`) + Wi-Fi/SSH stability.
+  4. **Rollback if any regression occurs**: run `bash workspace/deploy-jadn123-patches.sh rollback root@192.168.1.15` followed by one cold power cycle (restores `/mnt/dropcam/{nest_rtsp,local_start.sh}.before-jadn123` atomically).
