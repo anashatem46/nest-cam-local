@@ -23,6 +23,20 @@ if [ -x /mnt/dropcam/nest_onvif ] && ! pidof nest_onvif >/dev/null; then
   ) &
 fi
 
+# Hold AR6233 Bluetooth core in reset on Indoor hwver 4 before IAV/RTSP init
+# so unconfigured BT hardware does not contend on shared WM8974 I2S clocks.
+if [ "$(cat /mnt/dropcam/hwver 2>/dev/null)" = "4" ] &&
+   [ "$(cat /sys/module/ambarella_config/parameters/board_bt_reset_gpio_id 2>/dev/null)" = "42" ] &&
+   ! pidof nest_rtsp >/dev/null 2>&1; then
+  if [ ! -d /sys/class/gpio/gpio42 ]; then
+    printf '42\n' >/sys/class/gpio/export 2>/dev/null || true
+  fi
+  if [ -d /sys/class/gpio/gpio42 ] &&
+     [ "$(cat /sys/class/gpio/gpio42/active_low 2>/dev/null)" = "0" ]; then
+    printf 'low\n' >/sys/class/gpio/gpio42/direction 2>/dev/null || true
+  fi
+fi
+
 # Start RTSP with the audio directions enabled for this installation.
 while true; do
   # The stock filesystem has a static /dev/iav node before its driver loads.

@@ -24,14 +24,17 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#ifdef __linux__
 extern int __xstat(int ver, const char *path, struct stat *buf);
 static inline int stat_compat(const char *path, struct stat *buf) { return __xstat(3, path, buf); }
 #define stat(p, b) stat_compat((p), (b))
 extern int __lxstat(int ver, const char *path, struct stat *buf);
 static inline int lstat_compat(const char *path, struct stat *buf) { return __lxstat(3, path, buf); }
 #define lstat(p, b) lstat_compat((p), (b))
+#endif
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/ioctl.h>
@@ -48,6 +51,12 @@ static int  g_http_port = 80;
 static int  g_rtsp_port = 554;
 static char g_iface[32] = "wlan0";
 static time_t g_start_time = 0;
+static time_t g_clock_offset = 0;
+static bool g_time_manual = false;
+
+time_t onvif_now(void) {
+    return time(NULL) + g_clock_offset;
+}
 
 /* ---- Case-insensitive substring helper (avoids _GNU_SOURCE) ---- */
 static const char *ci_strstr(const char *h, const char *n) {
@@ -234,6 +243,7 @@ static void get_net_info(const char *ifname, net_info_t *ni) {
             struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
             inet_ntop(AF_INET, &sin->sin_addr, ni->ip, sizeof(ni->ip));
         }
+#ifdef __linux__
         if (ioctl(s, SIOCGIFNETMASK, &ifr) == 0) {
             struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_netmask;
             uint32_t mask = ntohl(sin->sin_addr.s_addr);
@@ -248,6 +258,7 @@ static void get_net_info(const char *ifname, net_info_t *ni) {
             snprintf(ni->mac_hex, sizeof(ni->mac_hex),
                      "%02x%02x%02x%02x%02x%02x", m[0],m[1],m[2],m[3],m[4],m[5]);
         }
+#endif
         close(s);
     }
     snprintf(ni->uuid, sizeof(ni->uuid), "2419d68a-2dd2-21b2-a205-%s", ni->mac_hex);
@@ -330,14 +341,23 @@ static void load_credentials(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return;
     char line[256];
-    if (fgets(line, sizeof(line), f)) {
+    bool got_creds = false;
+    while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = '\0';
-        char *sep = strchr(line, ':');
-        if (sep) {
-            *sep = '\0';
-            if (line[0]) strncpy(g_auth_user, line, sizeof(g_auth_user) - 1);
-            strncpy(g_auth_pass, sep + 1, sizeof(g_auth_pass) - 1);
+        if (!line[0] || line[0] == '#') continue;
+        if (strncmp(line, "push_allow=", 11) == 0) {
+            events_set_trusted_peers(line + 11);
+            continue;
+        }
+        if (!got_creds) {
+            char *sep = strchr(line, ':');
+            if (sep) {
+                *sep = '\0';
+                if (line[0]) strncpy(g_auth_user, line, sizeof(g_auth_user) - 1);
+                strncpy(g_auth_pass, sep + 1, sizeof(g_auth_pass) - 1);
+                got_creds = true;
+            }
         }
     }
     fclose(f);
@@ -777,7 +797,7 @@ static bool handle_soap(int fd, const char *path, const char *headers, const cha
     if (g_http_port == 80) snprintf(base_url, sizeof(base_url), "http://%s", host_ip);
     else snprintf(base_url, sizeof(base_url), "http://%s:%d", host_ip, g_http_port);
 
-    events_result_t event = events_request(fd, path, action, body, base_url);
+    events_result_t event = events_request(fd, path, action, body, base_url, peer_ip, host_ip);
     if (event != EVENTS_UNHANDLED) return event == EVENTS_PENDING;
 
     static char resp[20480];
@@ -789,12 +809,12 @@ static bool handle_soap(int fd, const char *path, const char *headers, const cha
     if (handle_audio_soap(fd, action, device_io, audio)) return false;
 
     if (strcasecmp(action, "GetSystemDateAndTime") == 0) {
-        time_t now = time(NULL);
+        time_t now = onvif_now();
         struct tm utc;
         gmtime_r(&now, &utc);
         snprintf(resp, sizeof(resp),
             "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime>"
-            "<tt:DateTimeType>NTP</tt:DateTimeType>"
+            "<tt:DateTimeType>%s</tt:DateTimeType>"
             "<tt:DaylightSavings>false</tt:DaylightSavings>"
             "<tt:TimeZone><tt:TZ>UTC0</tt:TZ></tt:TimeZone>"
             "<tt:UTCDateTime>"
@@ -806,9 +826,65 @@ static bool handle_soap(int fd, const char *path, const char *headers, const cha
             "<tt:Date><tt:Year>%d</tt:Year><tt:Month>%d</tt:Month><tt:Day>%d</tt:Day></tt:Date>"
             "</tt:LocalDateTime>"
             "</tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>",
+            g_time_manual ? "Manual" : "NTP",
             utc.tm_hour, utc.tm_min, utc.tm_sec, utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
             utc.tm_hour, utc.tm_min, utc.tm_sec, utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday);
         send_soap_ok(fd, resp);
+    }
+    else if (strcasecmp(action, "SetSystemDateAndTime") == 0) {
+        char dt_type[16] = "";
+        onvif_xml_get_tag(body, "DateTimeType", dt_type, sizeof(dt_type));
+        if (strcasecmp(dt_type, "NTP") == 0) {
+            g_time_manual = false;
+            fprintf(stderr, "[onvif] SetSystemDateAndTime type=NTP\n");
+            send_soap_ok(fd, "<tds:SetSystemDateAndTimeResponse/>");
+        } else if (dt_type[0] == '\0' || strcasecmp(dt_type, "Manual") == 0) {
+            char sy[16] = "", smo[16] = "", sd[16] = "", sh[16] = "", smi[16] = "", ss[16] = "";
+            if (!onvif_xml_get_tag(body, "Year", sy, sizeof(sy)) ||
+                !onvif_xml_get_tag(body, "Month", smo, sizeof(smo)) ||
+                !onvif_xml_get_tag(body, "Day", sd, sizeof(sd)) ||
+                !onvif_xml_get_tag(body, "Hour", sh, sizeof(sh)) ||
+                !onvif_xml_get_tag(body, "Minute", smi, sizeof(smi)) ||
+                !onvif_xml_get_tag(body, "Second", ss, sizeof(ss))) {
+                send_soap_unsupported(fd, "SetSystemDateAndTime");
+                return false;
+            }
+            int yr = atoi(sy), mo = atoi(smo), dy = atoi(sd);
+            int hr = atoi(sh), mn = atoi(smi), sc = atoi(ss);
+            if (yr < 1970 || yr > 2099 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+                hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 59) {
+                send_soap_unsupported(fd, "SetSystemDateAndTime");
+                return false;
+            }
+            struct tm utc = {0}, chk = {0};
+            utc.tm_year = yr - 1900;
+            utc.tm_mon = mo - 1;
+            utc.tm_mday = dy;
+            utc.tm_hour = hr;
+            utc.tm_min = mn;
+            utc.tm_sec = sc;
+            time_t target = timegm(&utc);
+            gmtime_r(&target, &chk);
+            if (target < 0 || chk.tm_year != utc.tm_year || chk.tm_mon != utc.tm_mon ||
+                chk.tm_mday != utc.tm_mday) {
+                send_soap_unsupported(fd, "SetSystemDateAndTime");
+                return false;
+            }
+            struct timeval stv = { .tv_sec = target, .tv_usec = 0 };
+            if (settimeofday(&stv, NULL) == 0) {
+                g_clock_offset = 0;
+                fprintf(stderr, "[onvif] SetSystemDateAndTime Manual=%04d-%02d-%02dT%02d:%02d:%02dZ (OS clock updated)\n",
+                        yr, mo, dy, hr, mn, sc);
+            } else {
+                g_clock_offset = target - time(NULL);
+                fprintf(stderr, "[onvif] SetSystemDateAndTime Manual=%04d-%02d-%02dT%02d:%02d:%02dZ (offset=%ld errno=%d)\n",
+                        yr, mo, dy, hr, mn, sc, (long)g_clock_offset, errno);
+            }
+            g_time_manual = true;
+            send_soap_ok(fd, "<tds:SetSystemDateAndTimeResponse/>");
+        } else {
+            send_soap_unsupported(fd, "SetSystemDateAndTime");
+        }
     }
     else if (strcasecmp(action, "GetDeviceInformation") == 0) {
         char serial[16], fw_ver[48];
@@ -1306,7 +1382,7 @@ static void handle_update_page(int fd) {
         "</form>"
         "<div id=\"app\" class=\"hid\">"
         "<dl><dt>Version</dt><dd id=\"v\">-</dd><dt>IP</dt><dd id=\"ip\">-</dd><dt>MAC</dt><dd id=\"mac\">-</dd></dl>"
-        "<input id=\"f\" type=\"file\" accept=\".tar.gz,.tgz\">"
+        "<input id=\"f\" type=\"file\" accept=\".tar.gz,.tgz,.gz\">"
         "<div class=\"row\">"
         "<button id=\"b\" class=\"btn\" type=\"button\">Upload &amp; Install</button>"
         "<button id=\"c\" class=\"btn sec\" type=\"button\">Check for Updates</button>"
@@ -1811,6 +1887,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) g_rtsp_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) strncpy(g_iface, argv[++i], sizeof(g_iface) - 1);
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) conf_path = argv[++i];
+        else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc) events_set_trusted_peers(argv[++i]);
+        else if (strcmp(argv[i], "-M") == 0 && i + 1 < argc) events_set_motion_path(argv[++i]);
     }
 
     setlinebuf(stderr);
@@ -1844,8 +1922,9 @@ int main(int argc, char **argv) {
             g_auth_user, g_auth_pass[0] ? "enabled" : "open");
 
     while (g_running) {
-        fd_set rfds;
+        fd_set rfds, wfds;
         FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
         FD_SET(hfd, &rfds);
         int maxfd = hfd;
         if (wfd >= 0) {
@@ -1853,15 +1932,15 @@ int main(int argc, char **argv) {
             if (wfd > maxfd) maxfd = wfd;
         }
         struct timeval tv;
-        events_poll(&rfds, &maxfd, &tv);
-        int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        events_poll(&rfds, &wfds, &maxfd, &tv);
+        int r = select(maxfd + 1, &rfds, &wfds, NULL, &tv);
         if (r < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (r == 0) continue;
 
-        events_readable(&rfds);
+        events_io(&rfds, &wfds);
         if (wfd >= 0 && FD_ISSET(wfd, &rfds)) {
             handle_wsd_packet(wfd);
         }
