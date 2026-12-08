@@ -1228,16 +1228,25 @@ static void service_audio(uint32_t now) {
     static uint8_t mic[AUDIO_PACKET_SAMPLES];
     static size_t mic_len;
     static uint32_t mic_ts;
-    static uint32_t last_capture_ms;
+    static bool have_ts, need_resync;
+    const int max_packets = AUDIO_CAPTURE_BUFFER_MS * (AUDIO_RTP_RATE / 1000) / AUDIO_PACKET_SAMPLES;
 
     if (g_audio_caps & AUDIO_CAPTURE) {
-        for (int packet = 0; packet < 8; packet++) {
-            size_t n = audio_capture(mic + mic_len, sizeof(mic) - mic_len);
-            if (!n) break;
-            if (now - last_capture_ms >= 120) {
-                mic_ts = now * (AUDIO_RTP_RATE / 1000);
+        for (int packet = 0; packet < max_packets; packet++) {
+            bool overrun = false;
+            size_t n = audio_capture(mic + mic_len, sizeof(mic) - mic_len, &overrun);
+            if (overrun) {
+                /* Sound was lost. Drop the partial packet so it is not spliced onto
+                 * post-recovery sound, and restart the clock when sound resumes. */
+                mic_len = 0;
+                need_resync = true;
             }
-            last_capture_ms = now;
+            if (!n) break;
+            if (!have_ts || need_resync) {
+                mic_ts = audio_rtp_clock(mic_ts, have_ts, need_resync, now);
+                have_ts = true;
+                need_resync = false;
+            }
             mic_len += n;
             if (mic_len != sizeof(mic)) continue;
             for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -2443,6 +2452,13 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-slow-shutter") == 0) slow_shutter = false;
         else if (strcmp(argv[i], "--mic") == 0) audio_requested |= AUDIO_CAPTURE;
         else if (strcmp(argv[i], "--speaker") == 0) audio_requested |= AUDIO_PLAYBACK;
+        else if (strcmp(argv[i], "--mic-channel") == 0 && i + 1 < argc) {
+            const char *mc = argv[++i];
+            if (strcmp(mc, "left") == 0) audio_set_mic_channel(MIC_CH_LEFT);
+            else if (strcmp(mc, "right") == 0) audio_set_mic_channel(MIC_CH_RIGHT);
+            else if (strcmp(mc, "mix") == 0) audio_set_mic_channel(MIC_CH_MIX);
+            else audio_set_mic_channel(MIC_CH_AUTO);
+        }
         else if (strcmp(argv[i], "--nv") == 0 && i + 1 < argc) {
             const char *m = argv[++i];
             if (strcmp(m, "on") == 0) nv_mode = NV_MODE_ON;
