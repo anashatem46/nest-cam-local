@@ -58,16 +58,16 @@ while true; do
   MAX_BITRATE=2200000
   MIN_BITRATE=600000
   SNAPSHOT_INTERVAL=0
-  SPEAKER_VOLUME=57
+  SPEAKER_VOLUME=""
   WM8974_CAPTURE_PROFILE=default
   EXTRA_RTSP_ARGS=""
-  if [ -f /mnt/dropcam/camera.conf ]; then
-    . /mnt/dropcam/camera.conf
-  fi
 
-  # Configure WM8974 mixer on Indoor hwver 4 according to active audio directions.
+  # Configure WM8974 default mixer on Indoor hwver 4 before sourcing camera.conf so
+  # either SPEAKER_VOLUME=... or direct amixer overrides in camera.conf take precedence.
   # Boot defaults attenuate speaker playback by -40 dB (PCM=215, Speaker=37).
+  IS_HWVER4=0
   if [ "$(cat /mnt/dropcam/hwver 2>/dev/null)" = "4" ] && command -v amixer >/dev/null 2>&1; then
+    IS_HWVER4=1
     if [ -s /tmp/wm8974-boot.state ] && [ -x /usr/sbin/alsactl ]; then
       /usr/sbin/alsactl -f /tmp/wm8974-boot.state restore 0 2>/dev/null || true
     fi
@@ -78,9 +78,23 @@ while true; do
         fi
         amixer -q -c 0 cset "name='Speaker Playback ZC Switch'" on 2>/dev/null || true
         amixer -q -c 0 cset "name='PCM Volume'" 255 2>/dev/null || true
-        amixer -q -c 0 cset "name='Speaker Playback Volume'" "$SPEAKER_VOLUME" 2>/dev/null || true
+        amixer -q -c 0 cset "name='Speaker Playback Volume'" 57 2>/dev/null || true
         amixer -q -c 0 cset "name='Speaker Playback Switch'" on 2>/dev/null || true
         amixer -q -c 0 cset "name='Speaker Mixer PCM Playback Switch'" on 2>/dev/null || true
+        ;;
+    esac
+  fi
+
+  if [ -f /mnt/dropcam/camera.conf ]; then
+    . /mnt/dropcam/camera.conf
+  fi
+
+  if [ "$IS_HWVER4" = "1" ]; then
+    case "$AUDIO_MODE" in
+      speaker|two-way)
+        if [ -n "$SPEAKER_VOLUME" ]; then
+          amixer -q -c 0 cset "name='Speaker Playback Volume'" "$SPEAKER_VOLUME" 2>/dev/null || true
+        fi
         ;;
     esac
     case "$AUDIO_MODE:$WM8974_CAPTURE_PROFILE" in
