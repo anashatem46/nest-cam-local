@@ -410,10 +410,12 @@ static bool rtsp_verify_auth(const char *method, const char *url, const char *re
         extract_digest_param(line, "nc", nc, sizeof(nc));
         extract_digest_param(line, "cnonce", cnonce, sizeof(cnonce));
 
-        /* HiLook signs the presentation URI for SETUP of advertised tracks. */
+        /* HiLook signs the presentation path, and LIVE555 signs the full
+         * presentation URL. Scope both forms to tracks advertised on this connection. */
         size_t base_len = strlen(described_stream1_url);
         bool setup_alias = base_len && strcmp(method, "SETUP") == 0 &&
-            strcmp(uri, STREAM1_PATH) == 0 && strncmp(url, described_stream1_url, base_len) == 0 &&
+            digest_uri_matches(uri, described_stream1_url) &&
+            strncmp(url, described_stream1_url, base_len) == 0 &&
             (strcmp(url + base_len, VIDEO_TRACK_SUFFIX) == 0 ||
              (described_mic && strcmp(url + base_len, MIC_TRACK_SUFFIX) == 0));
         if (strcmp(realm, "NestCamOutdoor") != 0 ||
