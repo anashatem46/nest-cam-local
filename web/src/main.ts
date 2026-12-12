@@ -288,6 +288,17 @@ sudo udevadm control --reload-rules &amp;&amp; sudo udevadm trigger</pre>
         <p class="hint" style="margin-top:0.35rem">Unplug the camera and reconnect it in DFU mode after applying the rule.</p>
       </details>`;
   }
+  if (plat === 'macos') {
+    return `
+      <details ${forceOpen}>
+        <summary>macOS USB troubleshooting</summary>
+        <ul class="checklist" style="margin-top:0.5rem">
+          <li>If prompted by macOS, click <strong>Allow</strong> for USB accessories (System Settings -> Privacy &amp; Security -> Allow accessories to connect).</li>
+          <li>Plug directly into a Mac USB port (or simple USB-C-to-A adapter) rather than an unpowered hub, and verify the DFU device appears in Terminal: <code>ioreg -p IOUSB -l | grep -i 4255</code>.</li>
+          <li>If Chrome still does not list <code>4255:0001</code> in the WebUSB picker on macOS, use the manual CLI workflow in <code>README.md</code> (skipping <code>libusb_reset_device()</code> and <code>libusb_set_configuration()</code> in <code>gpboot</code>).</li>
+        </ul>
+      </details>`;
+  }
   return '';
 }
 

@@ -141,6 +141,20 @@ Bright IR reflection off a nearby wall, soffit, or window can trick simple luma 
 
   Only `GLIBC_2.4` (and up to `GLIBC_2.13`) should appear.
 
+### Microphone Has Loud Hiss / White Noise
+
+The stock WM8974 kernel driver (`snd-soc-wm8974-amb.ko`) boots with both **hardware ALC** (`ALC Enable Switch = on`, `ALC Capture Max Gain = +35.25 dB`) and **`Capture Boost(+20dB) = on`** enabled — up to **+55.25 dB** of analog gain. While `ALC Enable Switch` is `on`, the WM8974 ignores manual `Capture PGA Volume` changes and continuously ramps gain to maximum during quiet periods, amplifying the mic noise floor into loud hiss.
+
+`local_start.sh` automatically applies cleaner defaults when `audio.mode` is `mic` or `two-way` (`MIC_ALC=off`, `MIC_BOOST=off`, `MIC_GAIN=32`). To tune gain live over SSH:
+
+```sh
+amixer sset 'ALC Enable Switch' off
+amixer sset 'Capture Boost(+20dB)' off
+amixer sset 'Capture PGA Volume' 32    # 0..63 (16 = 0 dB, 32 = +12 dB, 40 = +18 dB)
+```
+
+Once you find a clean level, persist it in `/mnt/dropcam/camera.conf` (`MIC_ALC`, `MIC_BOOST`, `MIC_GAIN`) so it survives reboots and firmware updates.
+
 ### Audio Testing Before Enabling Speaker or Two-Way Mode
 
 Leave `/mnt/dropcam/audio.mode` at `off` (or omitted) until you have tested audio on your physical mount:
@@ -162,9 +176,9 @@ Leave `/mnt/dropcam/audio.mode` at `off` (or omitted) until you have tested audi
 
 Because the Ambarella A5s ROM bootloader is read-only, a bad script on `mtd9` cannot brick the hardware:
 
-1. Unplug the camera, hold the physical bootloader button, and plug it into your Linux PC to enter USB DFU mode (`4255:0001`).
-2. Run `Dropcam-Rooter/root_camera.sh` (Option 1) to boot the RAM kernel and re-flash a clean `mtd9` partition.
-3. Or, to restore your exact pre-root backup (`backups/adc_stock.bin`) from the RAM kernel shell (`10.9.9.1`):
+1. Unplug the camera, hold the physical bootloader button, and plug it into your PC to enter USB DFU mode (`4255:0001`).
+2. Re-run the WebUSB Flasher (recommended, mounts UBIFS `mtd9` in-place), or boot the RAM recovery kernel with `gpboot --linux` (on macOS, skip `libusb_reset_device()` and `libusb_set_configuration()` in `gp_init_interface()` if `gpboot` hangs).
+3. From the RAM recovery shell (`10.9.9.1`), either mount `mtd9` as UBIFS (`ubiattach -m 9 -O 2048 && mount -t ubifs ubi0:adc /mnt/dropcam`) to fix/remove `ie_auto.sh`, or restore your exact pre-root raw backup (`backups/adc_stock.bin`):
 
    ```sh
    # On the camera in RAM kernel shell (after binding ambarella-nand):

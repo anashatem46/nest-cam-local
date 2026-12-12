@@ -33,18 +33,29 @@ while true; do
     fi
   fi
   set --
+  USE_MIC=0
   case "$(cat /mnt/dropcam/audio.mode 2>/dev/null)" in
-    mic) set -- --mic ;;
+    mic) set -- --mic; USE_MIC=1 ;;
     speaker) set -- --speaker ;;
-    two-way) set -- --mic --speaker ;;
+    two-way) set -- --mic --speaker; USE_MIC=1 ;;
   esac
-  # Load user-specific orientation/bitrate overrides if present (preserved across updates).
+  # Load user-specific orientation/bitrate/audio overrides if present (preserved across updates).
   MIRROR_MODE=3
   MAX_BITRATE=2200000
   MIN_BITRATE=600000
+  MIC_ALC=off
+  MIC_BOOST=off
+  MIC_GAIN=32
   EXTRA_RTSP_ARGS=""
   if [ -f /mnt/dropcam/camera.conf ]; then
     . /mnt/dropcam/camera.conf
+  fi
+  # Stock WM8974 probe enables hardware ALC (+35.25 dB max) + 20 dB boost,
+  # causing loud hiss in quiet rooms and ignoring manual Capture PGA Volume.
+  if [ "$USE_MIC" = 1 ] && command -v amixer >/dev/null 2>&1; then
+    [ -n "$MIC_ALC" ] && amixer -q sset 'ALC Enable Switch' "$MIC_ALC" 2>/dev/null || true
+    [ -n "$MIC_BOOST" ] && amixer -q sset 'Capture Boost(+20dB)' "$MIC_BOOST" 2>/dev/null || true
+    [ -n "$MIC_GAIN" ] && amixer -q sset 'Capture PGA Volume' "$MIC_GAIN" 2>/dev/null || true
   fi
   # ABR scales MIN_BITRATE..MAX_BITRATE with Wi-Fi headroom.
   /mnt/dropcam/nest_rtsp -w 1920 -h 1080 -b "$MAX_BITRATE" --min-bitrate "$MIN_BITRATE" -p 554 -m "$MIRROR_MODE" $EXTRA_RTSP_ARGS "$@" >/dev/null 2>&1
