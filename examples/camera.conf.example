@@ -12,5 +12,13 @@ MIRROR_MODE=3
 MAX_BITRATE=2200000
 MIN_BITRATE=600000
 
+# WM8974 microphone mixer settings (applied when audio.mode is "mic" or "two-way").
+# Stock kernel defaults enable hardware ALC (+35.25 dB max) + 20 dB boost, which
+# causes loud white-noise hiss and overrides manual Capture PGA Volume writes.
+MIC_ALC=off
+MIC_BOOST=off
+# Capture PGA Volume: 0..63 (0 = -12 dB, 16 = 0 dB, 32 = +12 dB, 63 = +35.25 dB)
+MIC_GAIN=32
+
 # Optional extra CLI flags passed to nest_rtsp (e.g. "--no-abr" or "--nv auto")
 EXTRA_RTSP_ARGS=""

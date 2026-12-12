@@ -161,8 +161,17 @@ export class WebUsbTransport implements UsbTransport {
     /*
      * WebUSB does not expose an unconfigured "configuration 0" state; only
      * select configuration 1 when the device is not yet configured.
+     * On macOS, issuing SET_CONFIGURATION to the Ambarella A5s ROM bootloader
+     * can hang the device (same as libusb_set_configuration() in gpboot), so
+     * skip selectConfiguration() there and let EP0 transfers proceed directly.
      */
-    if (this.device.configuration === null && this.device.configurations.length > 0) {
+    const isMacOs =
+      typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgent || '');
+    if (
+      !isMacOs &&
+      this.device.configuration === null &&
+      this.device.configurations.length > 0
+    ) {
       const cfgNum = this.device.configurations[0].configurationValue;
       if (cfgNum > 0) {
         try {

@@ -45,7 +45,7 @@ At boot, stock `/usr/bin/bootstrap.sh` checks for `/mnt/dropcam/ie_auto.sh` on t
 
 ![nest-cam-local boot and streaming architecture](docs/images/architecture.svg)
 
-Everything you install lives in `/mnt/dropcam` (~8 MB UBIFS flash partition on `mtd9`). The stock read-only root filesystem (`mtd6`) is never modified.
+Everything you install lives in `/mnt/dropcam` (~8 MB UBIFS flash partition on `mtd9`). The stock read-only root filesystem (`mtd6` or `mtd8`, depending on the active A/B OTA slot) is never modified.
 
 ## Browser WebUSB Flasher (Recommended)
 
@@ -135,15 +135,24 @@ Use [weegeeday/Dropcam-Rooter](https://github.com/weegeeday/Dropcam-Rooter) to r
    - Plug the USB cable into your Linux host while holding the button.
    - Wait 2 seconds, then release. The LED stays off and `lsusb` shows Ambarella bootloader VID:PID `4255:0001`.
 
-3. Run the rooting script:
+3. Run the rooting workflow:
 
-   ```bash
-   ./root_camera.sh
-   ```
+   > **Important (UBIFS vs JFFS2 on `mtd9`):** Upstream `Dropcam-Rooter/root_camera.sh` assumes an older JFFS2 partition on `mtd9` (extracting with `jefferson`, rebuilding with `mkfs.jffs2`, and running `flash_eraseall /dev/mtd9`). Gen 1 Nest Cam Outdoor (`hwver=5`) units use an existing **UBIFS** `adc` volume on `mtd9`. Do **not** erase `mtd9` or flash a JFFS2 image over a UBIFS volume — instead, boot the RAM recovery kernel with `gpboot --linux`, attach and mount the existing UBIFS volume in-place (preserving factory calibration and existing Wi-Fi config), and copy `ie_auto.sh` (plus `shadow` / `wpa_supplicant.conf` if needed) directly into `/mnt/dropcam`. (The [WebUSB Flasher](#browser-webusb-flasher-recommended) already does this UBIFS in-place install automatically.)
 
-   - Enter your Wi-Fi SSID and password when prompted.
-   - Choose **Option 1** (Boot camera into RAM via USB bootloader).
-   - Wait until the script finishes flashing `mtd9` and tells you to reboot.
+   > **macOS `gpboot` note:** On macOS, stock `gpboot` can hang the camera during USB initialization. If `gpboot --linux` hangs, edit `gopro-usb-tools/gp_api.c` and skip `libusb_reset_device()` and `libusb_set_configuration()` in `gp_init_interface()`, then rebuild `gpboot`.
+
+   On JFFS2 Dropcam units, `./root_camera.sh` (Option 1) automates the dump/repack/flash flow. On UBIFS Nest Cam Outdoor units:
+   - Boot the RAM recovery kernel (`sudo ./gpboot --linux` from `Dropcam-Rooter/gopro-usb-tools`), bring up the USB Ethernet interface (`10.9.9.2/24`), and `telnet 10.9.9.1`.
+   - Bind NAND, attach `mtd9` with 2048-byte subpage offset, and mount `ubi0:adc` directly:
+
+     ```sh
+     echo ambarella-nand > /sys/bus/platform/drivers/ambarella-nand/bind
+     ubiattach -m 9 -O 2048
+     mkdir -p /mnt/dropcam
+     mount -t ubifs ubi0:adc /mnt/dropcam
+     ```
+
+   - Install `ie_auto.sh` (and optionally update `/mnt/dropcam/shadow` or `/mnt/dropcam/wpa_supplicant.conf`), then `sync`, `umount /mnt/dropcam`, `ubidetach -m 9`, and power-cycle the camera.
 
 4. Unplug the camera and plug it back in to boot normally. Find its IP address on your router's DHCP client list (or connect via USB Ethernet rescue; see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
 
@@ -158,11 +167,21 @@ Use [weegeeday/Dropcam-Rooter](https://github.com/weegeeday/Dropcam-Rooter) to r
 
    Confirm `hwver` reports `5` for a Gen 1 Nest Cam Outdoor.
 
-6. **Back up stock flash partitions** before making further changes. Return to your `nest-cam-local` directory (`cd ..`) and pull `mtd9` (config) and `mtd6` (active rootfs) into `backups/`:
+6. **Back up stock flash partitions** before making further changes. Return to your `nest-cam-local` directory (`cd ..`) and pull `mtd9` (config) and the active rootfs partition into `backups/`:
 
    ```bash
    mkdir -p backups
    ```
+
+   First check which rootfs slot is active on your camera — Nest uses A/B rootfs partitions, so the active rootfs may be **`mtd6`** or **`mtd8`** depending on which OTA slot last booted:
+
+   ```sh
+   # On the camera: check ubi.mtd=N in /proc/cmdline and partition names in /proc/mtd
+   cat /proc/cmdline
+   cat /proc/mtd
+   ```
+
+   Set `ROOTFS_MTD` to the active rootfs partition reported above (for example `mtd6` or `mtd8`).
 
    On your Linux PC, start a temporary netcat receiver for `mtd9`:
 
@@ -176,7 +195,7 @@ Use [weegeeday/Dropcam-Rooter](https://github.com/weegeeday/Dropcam-Rooter) to r
    dd if=/dev/mtd9 bs=4096 | nc <YOUR_PC_IP> 9009
    ```
 
-   Repeat for `mtd6` (the ~43 MB UBIFS root filesystem, needed in Step 2 for cross-compilation):
+   Repeat for your active rootfs partition (`mtd6` or `mtd8`, the ~43 MB UBIFS root filesystem needed in Step 2 for cross-compilation):
 
    ```bash
    # On your Linux PC:
@@ -184,7 +203,7 @@ Use [weegeeday/Dropcam-Rooter](https://github.com/weegeeday/Dropcam-Rooter) to r
    ```
 
    ```sh
-   # On the camera:
+   # On the camera (replace mtd6 with mtd8 if your active rootfs is on mtd8):
    dd if=/dev/mtd6 bs=4096 | nc <YOUR_PC_IP> 9006
    ```
 
@@ -297,9 +316,9 @@ Create your local camera configuration files from the templates in `examples/`.
 
    `Dropcam-Rooter` already wrote `/mnt/dropcam/wpa_supplicant.conf` on the camera during Step 1. If you ever need to recreate or change your Wi-Fi network, see `examples/wpa_supplicant.conf.example`.
 
-4. **Set camera orientation and bitrate (`camera.conf`)**
+4. **Set camera orientation, bitrate, and mic gain (`camera.conf`)**
 
-   `local_start.sh` sources `/mnt/dropcam/camera.conf` if present, keeping your mount orientation and bitrate settings separate so future firmware updates never overwrite them. Copy the example template if you want to customize from the defaults (`MIRROR_MODE=3`, `MAX_BITRATE=2200000`, `MIN_BITRATE=600000`):
+   `local_start.sh` sources `/mnt/dropcam/camera.conf` if present, keeping your mount orientation, bitrate, and microphone mixer settings (`MIC_ALC`, `MIC_BOOST`, `MIC_GAIN`) separate so future firmware updates never overwrite them. Copy the example template if you want to customize from the defaults (`MIRROR_MODE=3`, `MAX_BITRATE=2200000`, `MIN_BITRATE=600000`, `MIC_ALC=off`, `MIC_BOOST=off`, `MIC_GAIN=32`):
 
    ```bash
    cp examples/camera.conf.example camera.conf
