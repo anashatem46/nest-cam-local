@@ -10,6 +10,8 @@
 #define AUDIO_PLAYBACK 2
 #define AUDIO_RTP_RATE 8000
 #define AUDIO_PACKET_SAMPLES 160
+/* Mic sound the capture buffer holds while the main loop is busy elsewhere. */
+#define AUDIO_CAPTURE_BUFFER_MS 1000
 
 int audio_open(int requested);
 void audio_close(void);

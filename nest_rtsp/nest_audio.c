@@ -7,10 +7,27 @@
 /* PCM API exported by the firmware's libasound.so.2. */
 typedef struct _snd_pcm snd_pcm_t;
 typedef struct _snd_pcm_sw_params snd_pcm_sw_params_t;
+typedef struct _snd_pcm_hw_params snd_pcm_hw_params_t;
 extern int snd_pcm_open(snd_pcm_t **, const char *, int, int);
 extern int snd_pcm_close(snd_pcm_t *);
 extern int snd_pcm_set_params(snd_pcm_t *, snd_pcm_format_t, snd_pcm_access_t,
                               unsigned, unsigned, int, unsigned);
+extern int snd_pcm_hw_params_malloc(snd_pcm_hw_params_t **);
+extern void snd_pcm_hw_params_free(snd_pcm_hw_params_t *);
+extern int snd_pcm_hw_params_any(snd_pcm_t *, snd_pcm_hw_params_t *);
+extern int snd_pcm_hw_params_set_access(snd_pcm_t *, snd_pcm_hw_params_t *,
+                                        snd_pcm_access_t);
+extern int snd_pcm_hw_params_set_format(snd_pcm_t *, snd_pcm_hw_params_t *,
+                                        snd_pcm_format_t);
+extern int snd_pcm_hw_params_set_channels(snd_pcm_t *, snd_pcm_hw_params_t *,
+                                          unsigned);
+extern int snd_pcm_hw_params_set_rate(snd_pcm_t *, snd_pcm_hw_params_t *,
+                                      unsigned, int);
+extern int snd_pcm_hw_params_set_period_time_near(snd_pcm_t *, snd_pcm_hw_params_t *,
+                                                  unsigned *, int *);
+extern int snd_pcm_hw_params_set_buffer_time_near(snd_pcm_t *, snd_pcm_hw_params_t *,
+                                                  unsigned *, int *);
+extern int snd_pcm_hw_params(snd_pcm_t *, snd_pcm_hw_params_t *);
 extern int snd_pcm_start(snd_pcm_t *);
 extern snd_pcm_state_t snd_pcm_state(snd_pcm_t *);
 extern int snd_pcm_drop(snd_pcm_t *);
@@ -35,10 +52,33 @@ static snd_pcm_t *capture;
 static snd_pcm_t *playback;
 static size_t playback_pending;
 
+/* Capture keeps AUDIO_CAPTURE_BUFFER_MS of sound in 20 ms periods, so the main
+ * loop can stall that long (e.g. Wi-Fi sending video or JPEG snapshots) without
+ * overrunning, while sound still arrives every 20 ms. snd_pcm_set_params would
+ * make each period a quarter of the buffer. */
+static int set_capture_params(snd_pcm_t *pcm) {
+    snd_pcm_hw_params_t *hw;
+    unsigned period_us = 20000, buffer_us = AUDIO_CAPTURE_BUFFER_MS * 1000;
+    int err = snd_pcm_hw_params_malloc(&hw);
+    if (err < 0) return err;
+    if ((err = snd_pcm_hw_params_any(pcm, hw)) >= 0 &&
+        (err = snd_pcm_hw_params_set_access(pcm, hw, SNDRV_PCM_ACCESS_RW_INTERLEAVED)) >= 0 &&
+        (err = snd_pcm_hw_params_set_format(pcm, hw, SNDRV_PCM_FORMAT_S16_LE)) >= 0 &&
+        (err = snd_pcm_hw_params_set_channels(pcm, hw, HW_CHANNELS)) >= 0 &&
+        (err = snd_pcm_hw_params_set_rate(pcm, hw, HW_RATE, 0)) >= 0 &&
+        (err = snd_pcm_hw_params_set_period_time_near(pcm, hw, &period_us, NULL)) >= 0 &&
+        (err = snd_pcm_hw_params_set_buffer_time_near(pcm, hw, &buffer_us, NULL)) >= 0)
+        err = snd_pcm_hw_params(pcm, hw);
+    snd_pcm_hw_params_free(hw);
+    return err;
+}
+
 static snd_pcm_t *open_pcm(int direction) {
     snd_pcm_t *pcm = NULL;
     int err = snd_pcm_open(&pcm, "hw:0,0", direction, PCM_NONBLOCK);
-    if (err >= 0) {
+    if (err >= 0 && direction == SNDRV_PCM_STREAM_CAPTURE) {
+        err = set_capture_params(pcm);
+    } else if (err >= 0) {
         err = snd_pcm_set_params(pcm, SNDRV_PCM_FORMAT_S16_LE,
                                  SNDRV_PCM_ACCESS_RW_INTERLEAVED, HW_CHANNELS,
                                  HW_RATE, 0, PCM_BUFFER_US);
@@ -103,8 +143,10 @@ size_t audio_capture(uint8_t *packet, size_t samples) {
     snd_pcm_sframes_t n = snd_pcm_readi(capture, pcm, samples);
     if (n == -EPIPE && snd_pcm_prepare(capture) >= 0) snd_pcm_start(capture);
     if (n <= 0) return 0;
+    /* WM8974 is a mono codec; only the left I²S slot carries ADC samples
+     * while the right slot reads 0. Use the left channel directly (+6 dB). */
     for (snd_pcm_sframes_t i = 0; i < n; i++)
-        packet[i] = pcm_to_mulaw((pcm[i * 2] + pcm[i * 2 + 1]) / 2);
+        packet[i] = pcm_to_mulaw(pcm[i * 2]);
     return (size_t)n;
 }
 
