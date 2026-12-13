@@ -188,6 +188,8 @@ struct iav_yuv_info_ex {
 /* ---- Globals ---- */
 static volatile int g_running = 1;
 static volatile int g_snap_req = 1; /* capture initial snapshot right away */
+/* Periodic snapshot interval (--snapshot-interval seconds); 0 = on demand only. */
+static uint32_t g_snap_interval_ms = 5000;
 static void on_sig(int sig) { (void)sig; g_running = 0; }
 static void on_usr1(int sig) { (void)sig; g_snap_req = 1; }
 
@@ -1175,16 +1177,19 @@ static void service_audio(uint32_t now) {
     static uint8_t mic[AUDIO_PACKET_SAMPLES];
     static size_t mic_len;
     static uint32_t mic_ts;
-    static uint32_t last_capture_ms;
+    const int32_t buffered = AUDIO_CAPTURE_BUFFER_MS * (AUDIO_RTP_RATE / 1000);
 
     if (g_audio_caps & AUDIO_CAPTURE) {
-        for (int packet = 0; packet < 8; packet++) {
+        for (int packet = 0; packet < buffered / AUDIO_PACKET_SAMPLES; packet++) {
             size_t n = audio_capture(mic + mic_len, sizeof(mic) - mic_len);
             if (!n) break;
-            if (now - last_capture_ms >= 120) {
+            /* Sound a stalled loop left in the capture buffer keeps its place in
+             * time. Restart the clock only when the capture is that far off the
+             * wall clock: at start, or when the buffer overran and sound was lost. */
+            int32_t behind = (int32_t)(now * (AUDIO_RTP_RATE / 1000) - mic_ts);
+            if (behind > buffered || behind < -buffered) {
                 mic_ts = now * (AUDIO_RTP_RATE / 1000);
             }
-            last_capture_ms = now;
             mic_len += n;
             if (mic_len != sizeof(mic)) continue;
             for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -1924,9 +1929,14 @@ static void sample_preview(int fd, ae_state_t *ae, nv_state_t *nv,
         }
     }
 
-    /* On-demand (SIGUSR1) or periodic (~5s) live JPEG snapshot for ONVIF GetSnapshotUri */
-    if (g_snap_req || (update_ae && (ae->step_count % 15) == 0)) {
+    /* On-demand (SIGUSR1) or periodic live JPEG snapshot for ONVIF GetSnapshotUri.
+     * Encoding in software blocks this loop for ~330 ms; use --snapshot-interval 0
+     * to take snapshots only on demand. */
+    static uint32_t last_snap_ms;
+    uint32_t snap_now = mono_ms();
+    if (g_snap_req || (update_ae && g_snap_interval_ms && snap_now - last_snap_ms >= g_snap_interval_ms)) {
         g_snap_req = 0;
+        last_snap_ms = snap_now;
         if (nv12_save_jpeg("/tmp/snapshot.jpg.tmp", y, uv, (int)yuv.width, (int)yuv.height, (int)yuv.pitch)) {
             rename("/tmp/snapshot.jpg.tmp", "/tmp/snapshot.jpg");
         }
@@ -2390,6 +2400,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-slow-shutter") == 0) slow_shutter = false;
         else if (strcmp(argv[i], "--mic") == 0) audio_requested |= AUDIO_CAPTURE;
         else if (strcmp(argv[i], "--speaker") == 0) audio_requested |= AUDIO_PLAYBACK;
+        else if (strcmp(argv[i], "--snapshot-interval") == 0 && i + 1 < argc) {
+            int s = atoi(argv[++i]);
+            g_snap_interval_ms = s > 0 ? (uint32_t)s * 1000 : 0;
+        }
         else if (strcmp(argv[i], "--nv") == 0 && i + 1 < argc) {
             const char *m = argv[++i];
             if (strcmp(m, "on") == 0) nv_mode = NV_MODE_ON;

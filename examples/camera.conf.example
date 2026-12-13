@@ -13,12 +13,17 @@ MAX_BITRATE=2200000
 MIN_BITRATE=600000
 
 # WM8974 microphone mixer settings (applied when audio.mode is "mic" or "two-way").
-# Stock kernel defaults enable hardware ALC (+35.25 dB max) + 20 dB boost, which
-# causes loud white-noise hiss and overrides manual Capture PGA Volume writes.
-MIC_ALC=off
-MIC_BOOST=off
-# Capture PGA Volume: 0..63 (0 = -12 dB, 16 = 0 dB, 32 = +12 dB, 63 = +35.25 dB)
+# With I2S clocks working (BT_RST_L / GPIO 42 held low), ALC + 20 dB boost gives
+# clean room-level pickup. Set MIC_ALC=off to use manual Capture PGA Volume instead.
+MIC_ALC=on
+MIC_BOOST=on
+# Capture PGA Volume (used when MIC_ALC=off): 0..63 (0 = -12 dB, 16 = 0 dB, 32 = +12 dB, 63 = +35.25 dB)
 MIC_GAIN=32
 
-# Optional extra CLI flags passed to nest_rtsp (e.g. "--no-abr" or "--nv auto")
+# WM8974 speaker mixer settings (applied when audio.mode is "speaker" or "two-way").
+# Stock boot defaults leave PCM=215 (-20 dB) and Speaker=37 (-20 dB).
+SPEAKER_PCM=255
+SPEAKER_VOL=57
+
+# Optional extra CLI flags passed to nest_rtsp (e.g. "--no-abr", "--nv auto", or "--snapshot-interval 0")
 EXTRA_RTSP_ARGS=""

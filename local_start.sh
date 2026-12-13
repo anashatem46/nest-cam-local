@@ -8,6 +8,14 @@ for led in /sys/class/leds/lp5521:channel*; do
   printf '0\n' >"$led/led_current"
 done
 
+# Hold the AR6233 Bluetooth core in reset (BT_RST_L, GPIO 42).
+# Without stock connect configuring it, Bluetooth holds the shared WM8974 I2S
+# clocks (BCLK/WS), causing corrupted mic PCM/hiss and a silent speaker.
+if [ -d /sys/class/gpio ]; then
+  [ -d /sys/class/gpio/gpio42 ] || echo 42 >/sys/class/gpio/export 2>/dev/null || true
+  [ -w /sys/class/gpio/gpio42/direction ] && echo low >/sys/class/gpio/gpio42/direction 2>/dev/null || true
+fi
+
 # Start ONVIF Profile S + WS-Discovery daemon (port 80 + UDP 3702) once wlan0 has an IPv4 address
 if [ -x /mnt/dropcam/nest_onvif ] && ! pidof nest_onvif >/dev/null; then
   (
@@ -34,28 +42,36 @@ while true; do
   fi
   set --
   USE_MIC=0
+  USE_SPEAKER=0
   case "$(cat /mnt/dropcam/audio.mode 2>/dev/null)" in
     mic) set -- --mic; USE_MIC=1 ;;
-    speaker) set -- --speaker ;;
-    two-way) set -- --mic --speaker; USE_MIC=1 ;;
+    speaker) set -- --speaker; USE_SPEAKER=1 ;;
+    two-way) set -- --mic --speaker; USE_MIC=1; USE_SPEAKER=1 ;;
   esac
   # Load user-specific orientation/bitrate/audio overrides if present (preserved across updates).
   MIRROR_MODE=3
   MAX_BITRATE=2200000
   MIN_BITRATE=600000
-  MIC_ALC=off
-  MIC_BOOST=off
+  MIC_ALC=on
+  MIC_BOOST=on
   MIC_GAIN=32
+  SPEAKER_PCM=255
+  SPEAKER_VOL=57
   EXTRA_RTSP_ARGS=""
   if [ -f /mnt/dropcam/camera.conf ]; then
     . /mnt/dropcam/camera.conf
   fi
-  # Stock WM8974 probe enables hardware ALC (+35.25 dB max) + 20 dB boost,
-  # causing loud hiss in quiet rooms and ignoring manual Capture PGA Volume.
-  if [ "$USE_MIC" = 1 ] && command -v amixer >/dev/null 2>&1; then
-    [ -n "$MIC_ALC" ] && amixer -q sset 'ALC Enable Switch' "$MIC_ALC" 2>/dev/null || true
-    [ -n "$MIC_BOOST" ] && amixer -q sset 'Capture Boost(+20dB)' "$MIC_BOOST" 2>/dev/null || true
-    [ -n "$MIC_GAIN" ] && amixer -q sset 'Capture PGA Volume' "$MIC_GAIN" 2>/dev/null || true
+  if command -v amixer >/dev/null 2>&1; then
+    if [ "$USE_MIC" = 1 ]; then
+      [ -n "$MIC_ALC" ] && amixer -q sset 'ALC Enable Switch' "$MIC_ALC" 2>/dev/null || true
+      [ -n "$MIC_BOOST" ] && amixer -q sset 'Capture Boost(+20dB)' "$MIC_BOOST" 2>/dev/null || true
+      [ -n "$MIC_GAIN" ] && amixer -q sset 'Capture PGA Volume' "$MIC_GAIN" 2>/dev/null || true
+    fi
+    if [ "$USE_SPEAKER" = 1 ]; then
+      # Stock boot defaults leave PCM=215 (-20 dB) and Speaker=37 (-20 dB).
+      [ -n "$SPEAKER_PCM" ] && amixer -q sset 'PCM' "$SPEAKER_PCM" 2>/dev/null || true
+      [ -n "$SPEAKER_VOL" ] && amixer -q sset 'Speaker' "$SPEAKER_VOL" 2>/dev/null || true
+    fi
   fi
   # ABR scales MIN_BITRATE..MAX_BITRATE with Wi-Fi headroom.
   /mnt/dropcam/nest_rtsp -w 1920 -h 1080 -b "$MAX_BITRATE" --min-bitrate "$MIN_BITRATE" -p 554 -m "$MIRROR_MODE" $EXTRA_RTSP_ARGS "$@" >/dev/null 2>&1

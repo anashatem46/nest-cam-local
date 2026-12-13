@@ -141,19 +141,30 @@ Bright IR reflection off a nearby wall, soffit, or window can trick simple luma 
 
   Only `GLIBC_2.4` (and up to `GLIBC_2.13`) should appear.
 
-### Microphone Has Loud Hiss / White Noise
+### Microphone Has Loud Hiss / Corrupted Audio or Silent Speaker
 
-The stock WM8974 kernel driver (`snd-soc-wm8974-amb.ko`) boots with both **hardware ALC** (`ALC Enable Switch = on`, `ALC Capture Max Gain = +35.25 dB`) and **`Capture Boost(+20dB) = on`** enabled — up to **+55.25 dB** of analog gain. While `ALC Enable Switch` is `on`, the WM8974 ignores manual `Capture PGA Volume` changes and continuously ramps gain to maximum during quiet periods, amplifying the mic noise floor into loud hiss.
+On both Gen 1 Nest Cam Indoor (`hwver=4`) and Outdoor (`hwver=5`), the AR6233 Bluetooth core shares the I²S bit clock (GPIO 78) and frame clock (GPIO 77) lines with the WM8974 audio codec. Stock boot releases Bluetooth from reset, and because `nest-cam-local` replaces stock `connect` with a sleep loop, the unconfigured Bluetooth core holds the I²S clock lines — producing corrupted 1-bit PCM/loud hiss on the mic and a silent speaker.
 
-`local_start.sh` automatically applies cleaner defaults when `audio.mode` is `mic` or `two-way` (`MIC_ALC=off`, `MIC_BOOST=off`, `MIC_GAIN=32`). To tune gain live over SSH:
+`local_start.sh` holds GPIO 42 (`BT_RST_L`) low at startup to release the shared I²S clocks (Wi-Fi is unaffected):
+
+```sh
+[ -d /sys/class/gpio/gpio42 ] || echo 42 > /sys/class/gpio/export
+echo low > /sys/class/gpio/gpio42/direction
+```
+
+If you are running an older `local_start.sh`, add those lines to `/mnt/dropcam/camera.conf` and restart `nest_rtsp` (`killall nest_rtsp`).
+
+`local_start.sh` also configures sensible WM8974 mixer defaults (`MIC_ALC=on`, `MIC_BOOST=on`, `MIC_GAIN=32`, `SPEAKER_PCM=255`, `SPEAKER_VOL=57`). To tune gain live over SSH:
 
 ```sh
 amixer sset 'ALC Enable Switch' off
 amixer sset 'Capture Boost(+20dB)' off
 amixer sset 'Capture PGA Volume' 32    # 0..63 (16 = 0 dB, 32 = +12 dB, 40 = +18 dB)
+amixer sset 'PCM' 255                  # speaker digital level (stock boot is 215 / -20 dB)
+amixer sset 'Speaker' 57               # speaker analog level (stock boot is 37 / -20 dB)
 ```
 
-Once you find a clean level, persist it in `/mnt/dropcam/camera.conf` (`MIC_ALC`, `MIC_BOOST`, `MIC_GAIN`) so it survives reboots and firmware updates.
+Once you find a clean level, persist it in `/mnt/dropcam/camera.conf` so it survives reboots and firmware updates. If you want to disable periodic background JPEG snapshots (and take them only on demand via `SIGUSR1` / ONVIF `GetSnapshotUri`), add `EXTRA_RTSP_ARGS="--snapshot-interval 0"` to `camera.conf`.
 
 ### Audio Testing Before Enabling Speaker or Two-Way Mode
 

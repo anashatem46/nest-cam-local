@@ -316,9 +316,9 @@ Create your local camera configuration files from the templates in `examples/`.
 
    `Dropcam-Rooter` already wrote `/mnt/dropcam/wpa_supplicant.conf` on the camera during Step 1. If you ever need to recreate or change your Wi-Fi network, see `examples/wpa_supplicant.conf.example`.
 
-4. **Set camera orientation, bitrate, and mic gain (`camera.conf`)**
+4. **Set camera orientation, bitrate, and audio gain (`camera.conf`)**
 
-   `local_start.sh` sources `/mnt/dropcam/camera.conf` if present, keeping your mount orientation, bitrate, and microphone mixer settings (`MIC_ALC`, `MIC_BOOST`, `MIC_GAIN`) separate so future firmware updates never overwrite them. Copy the example template if you want to customize from the defaults (`MIRROR_MODE=3`, `MAX_BITRATE=2200000`, `MIN_BITRATE=600000`, `MIC_ALC=off`, `MIC_BOOST=off`, `MIC_GAIN=32`):
+   `local_start.sh` sources `/mnt/dropcam/camera.conf` if present, keeping your mount orientation, bitrate, and audio mixer settings (`MIC_ALC`, `MIC_BOOST`, `MIC_GAIN`, `SPEAKER_PCM`, `SPEAKER_VOL`) separate so future firmware updates never overwrite them. Copy the example template if you want to customize from the defaults (`MIRROR_MODE=3`, `MAX_BITRATE=2200000`, `MIN_BITRATE=600000`, `MIC_ALC=on`, `MIC_BOOST=on`, `MIC_GAIN=32`, `SPEAKER_PCM=255`, `SPEAKER_VOL=57`):
 
    ```bash
    cp examples/camera.conf.example camera.conf
