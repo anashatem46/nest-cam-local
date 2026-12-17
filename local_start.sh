@@ -63,14 +63,14 @@ while true; do
   fi
   if command -v amixer >/dev/null 2>&1; then
     if [ "$USE_MIC" = 1 ]; then
-      [ -n "$MIC_ALC" ] && amixer -q sset 'ALC Enable Switch' "$MIC_ALC" 2>/dev/null || true
-      [ -n "$MIC_BOOST" ] && amixer -q sset 'Capture Boost(+20dB)' "$MIC_BOOST" 2>/dev/null || true
-      [ -n "$MIC_GAIN" ] && amixer -q sset 'Capture PGA Volume' "$MIC_GAIN" 2>/dev/null || true
+      [ -n "$MIC_ALC" ] && amixer -q sset 'ALC Enable' "$MIC_ALC" || true
+      [ -n "$MIC_BOOST" ] && amixer -q sset 'Capture Boost(+20dB)' "$MIC_BOOST" || true
+      [ -n "$MIC_GAIN" ] && amixer -q sset 'Capture PGA' "$MIC_GAIN" || true
     fi
     if [ "$USE_SPEAKER" = 1 ]; then
       # Stock boot defaults leave PCM=215 (-20 dB) and Speaker=37 (-20 dB).
-      [ -n "$SPEAKER_PCM" ] && amixer -q sset 'PCM' "$SPEAKER_PCM" 2>/dev/null || true
-      [ -n "$SPEAKER_VOL" ] && amixer -q sset 'Speaker' "$SPEAKER_VOL" 2>/dev/null || true
+      [ -n "$SPEAKER_PCM" ] && amixer -q sset 'PCM' "$SPEAKER_PCM" || true
+      [ -n "$SPEAKER_VOL" ] && amixer -q sset 'Speaker' "$SPEAKER_VOL" || true
     fi
   fi
   # ABR scales MIN_BITRATE..MAX_BITRATE with Wi-Fi headroom.
