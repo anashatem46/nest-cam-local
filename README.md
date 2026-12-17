@@ -1,3 +1,9 @@
+<!-- FORK-OVERVIEW-START -->
+> **Fork Notice:** This public fork of [`hcampbell98/nest-cam-local`](https://github.com/hcampbell98/nest-cam-local) preserves upstream compatibility on `main` while organizing independent fixes, Nest Cam Indoor (`A0005` / `hwver=4`) work, and experimental Mac HomeKit development across dedicated branches.
+>
+> See [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md), [DEVELOPMENT.md](DEVELOPMENT.md), [BRANCH_STRATEGY.md](BRANCH_STRATEGY.md), and [ROADMAP.md](ROADMAP.md) for fork documentation.
+<!-- FORK-OVERVIEW-END -->
+
 # nest-cam-local
 
 Reclaim a Gen 1 Nest Cam Outdoor from the cloud and turn it into a 100% local, privacy-respecting ONVIF Profile S and 1080p H.264 RTSP IP camera. Works offline with UniFi Protect, Frigate, Home Assistant, go2rtc, Blue Iris, or any standard ONVIF/RTSP NVR.

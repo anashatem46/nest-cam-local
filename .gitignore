@@ -13,6 +13,8 @@ nest-cam-local-update-*.tar.gz
 web/node_modules/
 web/dist/
 web/public/assets/
+homekit/node_modules/
+homekit/build/
 
 # Camera captures, test frames, and local media
 color_test/
@@ -24,18 +26,33 @@ color_test/
 *.h264
 *.mp4
 *.yuv
+*.wav
+*.pcap
+*.pcapng
 
 # Credentials, keys, and device-specific configs
 onvif.conf
 camera.conf
 wpa_supplicant.conf
 audio.mode
+.env
+go2rtc.yaml
+go2rtc.yml
+camera1-rtsp.json
+.nest-hap-synthetic/
 *.key
 *.pem
+*.p12
+*.pfx
 *host_key*
 
-# Logs & temp files
+# Logs, local handovers & temp files
 *.log
 *.tmp
 *.swp
 .DS_Store
+__pycache__/
+HANDOVER.md
+AGY_HANDOVER.md
+SECURITY_AUDIT.md
+CODEX_*.md
