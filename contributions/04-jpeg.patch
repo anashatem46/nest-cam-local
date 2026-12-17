@@ -1,0 +1,237 @@
+diff --git a/nest_rtsp/nv12_jpeg.h b/nest_rtsp/nv12_jpeg.h
+--- a/nest_rtsp/nv12_jpeg.h
++++ b/nest_rtsp/nv12_jpeg.h
+@@ -6,6 +6,7 @@
+ #ifndef NV12_JPEG_H
+ #define NV12_JPEG_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <stddef.h>
+ #include <string.h>
+@@ -198,16 +199,23 @@
+         }
+     }
+ 
+-    /* Col 1D DCT + Quantize: shift right 16 (total shift 26 = 13+13) */
++    /* Col 1D DCT + Quantize: shift right 16 (total shift 26 = 13+13).
++     * ARMv6 lacks hardware integer division; skip software __aeabi_idiv for
++     * coefficients strictly inside (-q*2^15, +q*2^15), which quantize identically to 0. */
+     for (int u = 0; u < 8; u++) {
+         for (int v = 0; v < 8; v++) {
+             const int32_t *c = j_dct_cos[v];
+             int32_t s = tmp[0*8+u]*c[0] + tmp[1*8+u]*c[1] + tmp[2*8+u]*c[2] + tmp[3*8+u]*c[3]
+                       + tmp[4*8+u]*c[4] + tmp[5*8+u]*c[5] + tmp[6*8+u]*c[6] + tmp[7*8+u]*c[7];
+             int32_t q = qtab[v * 8 + u];
+-            int32_t val = (s >= 0) ? ((s + (q << 15)) / (q << 16))
+-                                   : -((-s + (q << 15)) / (q << 16));
+-            coef[v * 8 + u] = (int16_t)val;
++            int32_t half_q = q << 15;
++            if (s < half_q && s > -half_q) {
++                coef[v * 8 + u] = 0;
++            } else {
++                int32_t val = (s >= 0) ? ((s + half_q) / (q << 16))
++                                       : -((-s + half_q) / (q << 16));
++                coef[v * 8 + u] = (int16_t)val;
++            }
+         }
+     }
+ 
+@@ -311,17 +319,45 @@
+     jw_byte(&w, 0); jw_byte(&w, 63); jw_byte(&w, 0);
+ 
+     int prev_y = 0, prev_cb = 0, prev_cr = 0;
+-    int16_t blk[64];
++    int16_t blk[64], blk_cb[64], blk_cr[64];
++
++    /* Burst-copy each 16-row MCU strip from uncached Ambarella MAP_DSP DMA memory
++     * into cached BSS before 8x8 block extraction to favor sequential reads. */
++    #define JPEG_STRIP_MAX_W 2048
++    static uint8_t j_y_strip[16][JPEG_STRIP_MAX_W];
++    static uint8_t j_uv_strip[8][JPEG_STRIP_MAX_W];
++    const bool use_strip = (width <= JPEG_STRIP_MAX_W);
+ 
+     for (int my = 0; my < height; my += 16) {
++        if (use_strip) {
++            for (int r = 0; r < 16; r++) {
++                int sy = my + r;
++                if (sy >= height) sy = height - 1;
++                memcpy(j_y_strip[r], y_plane + (size_t)sy * (size_t)pitch, (size_t)width);
++            }
++            if (uv_plane) {
++                int chroma_h = height / 2;
++                for (int r = 0; r < 8; r++) {
++                    int sy = (my / 2) + r;
++                    if (sy >= chroma_h) sy = chroma_h - 1;
++                    memcpy(j_uv_strip[r], uv_plane + (size_t)sy * (size_t)pitch, (size_t)width);
++                }
++            }
++        }
++
+         for (int mx = 0; mx < width; mx += 16) {
+             /* 4 Y blocks (TL, TR, BL, BR) */
+             for (int by = 0; by < 2; by++) {
+                 for (int bx = 0; bx < 2; bx++) {
+                     for (int r = 0; r < 8; r++) {
+-                        int sy = my + by * 8 + r;
+-                        if (sy >= height) sy = height - 1;
+-                        const uint8_t *row = y_plane + sy * pitch;
++                        const uint8_t *row;
++                        if (use_strip) {
++                            row = j_y_strip[by * 8 + r];
++                        } else {
++                            int sy = my + by * 8 + r;
++                            if (sy >= height) sy = height - 1;
++                            row = y_plane + (size_t)sy * (size_t)pitch;
++                        }
+                         for (int c = 0; c < 8; c++) {
+                             int sx = mx + bx * 8 + c;
+                             if (sx >= width) sx = width - 1;
+@@ -331,33 +367,37 @@
+                     j_encode_block(&w, blk, j_qtab_y, &g_ht_dcy, &g_ht_acy, &prev_y);
+                 }
+             }
+-            /* Cb (U) block */
++            /* Single-pass Cb (U) & Cr (V) deinterleave */
++            int chroma_w = width / 2;
++            int chroma_h = height / 2;
+             for (int r = 0; r < 8; r++) {
+-                int sy = (my / 2) + r;
+-                if (sy >= height / 2) sy = (height / 2) - 1;
+-                const uint8_t *uvrow = uv_plane ? (uv_plane + sy * pitch) : NULL;
++                const uint8_t *uvrow = NULL;
++                if (uv_plane) {
++                    if (use_strip) {
++                        uvrow = j_uv_strip[r];
++                    } else {
++                        int sy = (my / 2) + r;
++                        if (sy >= chroma_h) sy = chroma_h - 1;
++                        uvrow = uv_plane + (size_t)sy * (size_t)pitch;
++                    }
++                }
+                 for (int c = 0; c < 8; c++) {
+                     int sx = (mx / 2) + c;
+-                    if (sx >= width / 2) sx = (width / 2) - 1;
+-                    blk[r * 8 + c] = uvrow ? ((int16_t)uvrow[sx * 2] - 128) : 0;
++                    if (sx >= chroma_w) sx = chroma_w - 1;
++                    if (uvrow) {
++                        blk_cb[r * 8 + c] = (int16_t)uvrow[sx * 2] - 128;
++                        blk_cr[r * 8 + c] = (int16_t)uvrow[sx * 2 + 1] - 128;
++                    } else {
++                        blk_cb[r * 8 + c] = 0;
++                        blk_cr[r * 8 + c] = 0;
++                    }
+                 }
+             }
+-            j_encode_block(&w, blk, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cb);
+-
+-            /* Cr (V) block */
+-            for (int r = 0; r < 8; r++) {
+-                int sy = (my / 2) + r;
+-                if (sy >= height / 2) sy = (height / 2) - 1;
+-                const uint8_t *uvrow = uv_plane ? (uv_plane + sy * pitch) : NULL;
+-                for (int c = 0; c < 8; c++) {
+-                    int sx = (mx / 2) + c;
+-                    if (sx >= width / 2) sx = (width / 2) - 1;
+-                    blk[r * 8 + c] = uvrow ? ((int16_t)uvrow[sx * 2 + 1] - 128) : 0;
+-                }
+-            }
+-            j_encode_block(&w, blk, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cr);
+-        }
+-    }
++            j_encode_block(&w, blk_cb, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cb);
++            j_encode_block(&w, blk_cr, j_qtab_c, &g_ht_dcc, &g_ht_acc, &prev_cr);
++        }
++    }
++    #undef JPEG_STRIP_MAX_W
+ 
+     jw_bits_pad(&w);
+     jw_u16(&w, 0xffd9); /* EOI */
+diff --git a/tests/test_jpeg.py b/tests/test_jpeg.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_jpeg.py
+@@ -0,0 +1,83 @@
++"""Pass the original nv12_jpeg.h directory as the only argument."""
++import hashlib
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++ORIG_SRC = Path(sys.argv[1]).resolve()
++assert (ORIG_SRC / "nv12_jpeg.h").read_bytes() != (ROOT / "nest_rtsp/nv12_jpeg.h").read_bytes()
++
++
++def run_suite_2_jpeg_bit_exact(td: Path, runner_prefix=()):
++    """Suite 2: Verify optimized nv12_jpeg.h produces 100% bit-identical JPEGs to original."""
++    for tag, hdr_dir in (("orig", ORIG_SRC), ("opt", ROOT / "nest_rtsp")):
++        src = td / f"jpeg_{tag}.c"
++        src.write_text(r"""
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "nv12_jpeg.h"
++
++static void gen_pattern(uint8_t *y, uint8_t *uv, int w, int h, int pitch) {
++    (void)w;
++    for (int r = 0; r < h; r++) {
++        for (int c = 0; c < pitch; c++) {
++            y[r * pitch + c] = (uint8_t)((r * 37 + c * 13 + (r ^ c) * 7) & 0xff);
++        }
++    }
++    if (uv) {
++        for (int r = 0; r < h / 2; r++) {
++            for (int c = 0; c < pitch; c += 2) {
++                uv[r * pitch + c]     = (uint8_t)((40 + r * 5 + c * 3) & 0xff);
++                uv[r * pitch + c + 1] = (uint8_t)((200 - r * 3 + c * 2) & 0xff);
++            }
++        }
++    }
++}
++
++int main(int argc, char **argv) {
++    assert(argc == 6);
++    const char *out = argv[1];
++    int w = atoi(argv[2]), h = atoi(argv[3]), pitch = atoi(argv[4]), has_uv = atoi(argv[5]);
++    uint8_t *y = calloc((size_t)(h * pitch), 1);
++    uint8_t *uv = has_uv ? calloc((size_t)((h / 2) * pitch), 1) : NULL;
++    gen_pattern(y, uv, w, h, pitch);
++    assert(nv12_save_jpeg(out, y, uv, w, h, pitch));
++    free(y);
++    free(uv);
++    return 0;
++}
++""")
++        subprocess.run(
++            [os.environ.get("CC", "cc"), "-std=gnu99", "-O2", "-Wall", "-Wextra", "-Werror",
++             f"-I{hdr_dir}", str(src), "-o", str(td / f"jpeg_{tag}")],
++            check=True,
++        )
++
++    geometries = [
++        ("720x480_pad", 720, 480, 736, 1),
++        ("1920x1080_hd", 1920, 1080, 1920, 1),
++        ("710x470_edge", 710, 470, 768, 1),
++        ("320x240_gray", 320, 240, 320, 0),
++        ("2064x32_wide", 2064, 32, 2080, 1),
++    ]
++    for label, w, h, pitch, has_uv in geometries:
++        f_orig = td / f"{label}_orig.jpg"
++        f_opt = td / f"{label}_opt.jpg"
++        subprocess.run([*runner_prefix, str(td / "jpeg_orig"), str(f_orig), str(w), str(h), str(pitch), str(has_uv)], check=True)
++        subprocess.run([*runner_prefix, str(td / "jpeg_opt"), str(f_opt), str(w), str(h), str(pitch), str(has_uv)], check=True)
++        b_orig = f_orig.read_bytes()
++        b_opt = f_opt.read_bytes()
++        assert b_orig[:2] == b"\xff\xd8" and b_orig[-2:] == b"\xff\xd9", f"Invalid JPEG markers on {label}"
++        assert hashlib.sha256(b_orig).hexdigest() == hashlib.sha256(b_opt).hexdigest(), \
++            f"Bit-exact mismatch on {label}: orig={len(b_orig)} opt={len(b_opt)}"
++
++    print(f"PASS Suite 2 (nv12_jpeg.h Optimization): 5/5 geometries bit-for-bit SHA-256 identical to original")
++
++with tempfile.TemporaryDirectory() as tmp:
++    run_suite_2_jpeg_bit_exact(Path(tmp))

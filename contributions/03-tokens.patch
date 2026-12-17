@@ -1,0 +1,171 @@
+diff --git a/nest_onvif/nest_onvif.c b/nest_onvif/nest_onvif.c
+--- a/nest_onvif/nest_onvif.c
++++ b/nest_onvif/nest_onvif.c
+@@ -288,7 +288,8 @@
+ }
+ 
+ /* Extract the local name of the first child element inside <...:Body> */
+-static bool xml_get_soap_action(const char *xml, char *action, size_t max_len) {
++static bool xml_get_soap_action(const char *xml, char *action, size_t max_len,
++                                const char **operation) {
+     const char *p = xml;
+     while ((p = strchr(p, '<')) != NULL) {
+         p++;
+@@ -318,6 +319,7 @@
+                 if (alen >= max_len) alen = max_len - 1;
+                 memcpy(action, al, alen);
+                 action[alen] = '\0';
++                *operation = as - 1;
+                 return alen > 0;
+             }
+         }
+@@ -755,12 +757,47 @@
+     return true;
+ }
+ 
++#define MEDIA_PROFILE_TOKEN "Profile_1"
++
++static bool invalid_profile(const char *action, const char *operation) {
++    bool optional = !strcasecmp(action, "GetAudioOutputConfigurationOptions") ||
++                    !strcasecmp(action, "GetAudioDecoderConfigurationOptions");
++    if (!optional && strcasecmp(action, "GetProfile") &&
++        strcasecmp(action, "GetStreamUri") && strcasecmp(action, "GetSnapshotUri") &&
++        strcasecmp(action, "GetCompatibleAudioOutputConfigurations") &&
++        strcasecmp(action, "GetCompatibleAudioDecoderConfigurations"))
++        return false;
++
++    char token[64];
++    if (!onvif_xml_get_tag(operation, "ProfileToken", token, sizeof(token)))
++        return !optional;
++    return strcmp(token, MEDIA_PROFILE_TOKEN) != 0;
++}
++
++static void send_no_profile(int fd) {
++    static const char fault[] =
++        "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\""
++        " xmlns:ter=\"http://www.onvif.org/ver10/error\">"
++        "<s:Body><s:Fault><s:Code><s:Value>s:Sender</s:Value>"
++        "<s:Subcode><s:Value>ter:InvalidArgVal</s:Value>"
++        "<s:Subcode><s:Value>ter:NoProfile</s:Value></s:Subcode></s:Subcode></s:Code>"
++        "<s:Reason><s:Text xml:lang=\"en\">Unknown media profile</s:Text></s:Reason>"
++        "</s:Fault></s:Body></s:Envelope>";
++    char header[192];
++    int len = snprintf(header, sizeof(header),
++        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/soap+xml; charset=utf-8\r\n"
++        "Content-Length: %zu\r\nConnection: close\r\n\r\n", sizeof(fault) - 1);
++    if (len > 0 && (size_t)len < sizeof(header) && onvif_send_all(fd, header, (size_t)len))
++        onvif_send_all(fd, fault, sizeof(fault) - 1);
++}
++
+ /* ---- SOAP Action Dispatcher ---- */
+ /* Return true when the event loop owns the HTTP connection. */
+ static bool handle_soap(int fd, const char *path, const char *headers, const char *body,
+                         const char *host_ip, const char *peer_ip, const net_info_t *ni) {
+     char action[96] = "";
+-    xml_get_soap_action(body, action, sizeof(action));
++    const char *operation = "";
++    xml_get_soap_action(body, action, sizeof(action), &operation);
+ 
+     bool is_time = (strcasecmp(action, "GetSystemDateAndTime") == 0);
+     bool authed = is_time || verify_auth("POST", headers, body);
+@@ -786,6 +823,10 @@
+     int audio_out = (audio & AUDIO_PLAYBACK) != 0;
+     bool device_io = strcmp(path, "/onvif/deviceio_service") == 0;
+ 
++    if (!device_io && invalid_profile(action, operation)) {
++        send_no_profile(fd);
++        return false;
++    }
+     if (handle_audio_soap(fd, action, device_io, audio)) return false;
+ 
+     if (strcasecmp(action, "GetSystemDateAndTime") == 0) {
+@@ -1037,7 +1078,7 @@
+         const char *tag = (strcasecmp(action, "GetProfile") == 0) ? "Profile" : "Profiles";
+         snprintf(resp, sizeof(resp),
+             "<trt:%sResponse>"
+-            "<trt:%s token=\"Profile_1\" fixed=\"true\">"
++            "<trt:%s token=\"" MEDIA_PROFILE_TOKEN "\" fixed=\"true\">"
+               "<tt:Name>MainStream</tt:Name>"
+               "<tt:VideoSourceConfiguration token=\"" MOTION_SOURCE_TOKEN "\">"
+                 "<tt:Name>VideoSourceConfig_1</tt:Name>"
+diff --git a/tests/test_profile_tokens.c b/tests/test_profile_tokens.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_profile_tokens.c
+@@ -0,0 +1,76 @@
++/* Compile with nest_onvif/nest_events.c. No running service is needed. */
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#ifdef __APPLE__
++/* The production daemon uses Linux stat and interface ioctls outside this test. */
++#define ifr_netmask ifr_addr
++#define ifr_hwaddr ifr_addr
++#define SIOCGIFHWADDR 0
++int __xstat(int version, const char *path, struct stat *out) {
++    (void)version;
++    return stat(path, out);
++}
++int __lxstat(int version, const char *path, struct stat *out) {
++    (void)version;
++    return lstat(path, out);
++}
++#endif
++
++static char reply[32768];
++static size_t used;
++static ssize_t record_reply(int fd, const void *data, size_t length, int flags) {
++    (void)fd;
++    (void)flags;
++    assert(used + length < sizeof(reply));
++    memcpy(reply + used, data, length);
++    used += length;
++    reply[used] = 0;
++    return (ssize_t)length;
++}
++
++#include "../nest_rtsp/nest_audio.h"
++#undef NEST_AUDIO_STATUS
++#define NEST_AUDIO_STATUS "/dev/null"
++#define main daemon_main
++#define send record_reply
++#include "../nest_onvif/nest_onvif.c"
++#undef send
++#undef main
++
++static void check(const char *action, const char *params, const char *expected) {
++    char body[2048];
++    net_info_t info = {0};
++    snprintf(body, sizeof(body),
++        "<Envelope><Header><ProfileToken>ignore</ProfileToken></Header>"
++        "<Body><m:%s xmlns:m='http://www.onvif.org/ver10/media/wsdl'>%s</m:%s></Body></Envelope>",
++        action, params, action);
++    used = 0;
++    handle_soap(1, "/onvif/media_service", "", body, "192.0.2.10", "192.0.2.20", &info);
++    assert(used && strstr(reply, expected));
++    if (!strcmp(expected, "ter:NoProfile")) {
++        assert(strstr(reply, "s:Sender") && strstr(reply, "ter:InvalidArgVal"));
++        assert(strstr(reply, "HTTP/1.1 500"));
++    }
++}
++
++int main(void) {
++    const char *required[] = {"GetProfile", "GetStreamUri", "GetSnapshotUri",
++        "GetCompatibleAudioOutputConfigurations", "GetCompatibleAudioDecoderConfigurations"};
++    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
++        check(required[i], "<ProfileToken>Profile_1</ProfileToken>", "HTTP/1.1 200");
++        check(required[i], "<ProfileToken>profile_1</ProfileToken>", "ter:NoProfile");
++        check(required[i], "", "ter:NoProfile");
++    }
++    const char *options[] = {"GetAudioOutputConfigurationOptions", "GetAudioDecoderConfigurationOptions"};
++    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
++        check(options[i], "<ProfileToken>unknown</ProfileToken>", "ter:NoProfile");
++        /* With audio disabled, omitted and valid tokens reach normal capability handling. */
++        check(options[i], "", "ter:ActionNotSupported");
++        check(options[i], "<ProfileToken>Profile_1</ProfileToken>", "ter:ActionNotSupported");
++    }
++    check("GetProfiles", "", "Profile_1");
++    puts("PASS required and optional profile tokens and profile listing");
++}

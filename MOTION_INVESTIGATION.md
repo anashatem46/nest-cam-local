@@ -1,8 +1,28 @@
 # ONVIF Push Motion Events Investigation & Implementation (`nest_onvif`)
 
-Status: **Implementation and offline native + ARMv6 QEMU verification complete. Candidate binary built; awaiting user approval to deploy.**  
-Date: 2026-12-07 UTC  
-Camera audio baseline: **Unchanged (`audio.mode = off`, `nest_rtsp` `PID 2339`, SHA-256 `2e11500fb4509be86521aad166dc7219fff42f70811fb9bce560c0c0ad54835b`; no audio, DSP, I²S, or codec files touched).**
+The December 7 sections document the original ONVIF implementation. Camera 1 now runs that ONVIF binary and the later LIVE555/audio encoder.
+
+## December 9 follow-up on the missing Hik-Connect notifications
+
+### Camera and recorder evidence
+
+- Camera 1 was on the same boot `8fde1220-9fc3-4589-9cec-a2ff277e418a` used for the prior live checks. The active binaries were `nest_rtsp` PID 1940, SHA-256 `8c50f95a5cb6dfdb92ba5a5cea12a22304fde1e461734ccac0df9c2e12664352`, and `nest_onvif` PID 945, SHA-256 `b67f6cf32c90d6a68a6683a4d2b4dec6a6ef390681a95280ffa877a694f78b82`. Each used one sleeping thread. The encoder had nine file descriptors and about 1,940 KiB RSS. ONVIF had five descriptors and 764 KiB RSS. Free RAM was about 106 MiB. These observations show no evidence of resource exhaustion during the sample. [Camera baseline](workspace/live-motion-investigation.9Hn8FM/camera-baseline.txt)
+- The user reported the last two Hik-Connect Event Messages at 00:28 and 00:29 Cairo time. The earlier capture preserved three acknowledged `MotionAlarm=true/false` pairs, including two additional pairs before the 00:30 test subscription. The full camera log retained six further pairs acknowledged by `192.168.1.11:30960`, for nine pairs total in that log. The firmware emits each `Pushed MotionAlarm` line after an HTTP 2xx callback response. The log has no per-event timestamps, so the individual pairs cannot be matched one-to-one to the two Hik-Connect entries. [Earlier push capture](workspace/live-motion-cam1.WbkZLz/push-before.txt), [Retained ONVIF log](workspace/live-motion-investigation.9Hn8FM/onvif-before.log), [Push response handler](nest_onvif/nest_events.c)
+- At baseline the state file contained `0 1796787778`, an idle state published at 05:42:58 Cairo time. The last JPEG was written at 00:36:42. Motion is sampled from preview luma every fifth encoded frame, independently of the JPEG scheduler. The detector examines a 48 × 32 grid, requires at least 16 adjacent changed cells, uses luma delta thresholds of 16 by day and 20 at night, and cancels candidates after a sub-threshold sample. It uses 160 ms onset debounce, 2.5 s idle hold and 1.2 s IR settling. The state file is atomically replaced on initialization or transition, so a stable modification time while idle is expected. Motion state publication hours after the last JPEG confirms operation with `--snapshot-interval 0`. [Detector](nest_rtsp/nest_motion.c), [Preview scheduling](nest_rtsp/nest_rtsp.c)
+- A short, read-only syscall trace of the ONVIF process observed two live Renew requests from the DVR, both for subscription prefix `ae9bd881`. They arrived at 03:58:34 and 03:59:04 UTC, requested `PT60S`, and both returned HTTP 200 with a new expiry 60 seconds from the reported current time. The same subscription was created earlier in the retained log, received hundreds of Renew requests, and was active during the six additional acknowledged motion pairs. The camera's reported UTC was about one to two seconds ahead of the Mac during this check. The DVR returned HTTP 404 at the standard time-service path, so its current wall clock remains unverified. The syscall trace saved HTTP metadata only. [DVR renewal responses](workspace/live-motion-investigation.9Hn8FM/dvr-renewals-verified.json), [DVR clock probe](workspace/live-motion-investigation.9Hn8FM/dvr-clock-check.json)
+- The separate PullPoint observer received both topics with `Initialized=false`. The first run completed 79 pulls and two successful renewals. The follow-up completed 140 pulls and four successful renewals, extending past its initial 60-second lease. The simultaneous SSH observer saw an unchanged idle state across 214 samples. The physical stimulus was unavailable, so no controlled start/end or cooldown repeat was performed. This confirms polling and renewal on the live camera while idle. Push and PullPoint have separate slot quotas, and the live DVR renewed while the diagnostic observer was polling. [Initial PullPoint](workspace/live-motion-investigation.9Hn8FM/ambient-pull.jsonl), [Follow-up PullPoint](workspace/live-motion-investigation.9Hn8FM/controlled-pull.jsonl), [State samples](workspace/live-motion-investigation.9Hn8FM/camera-motion-samples.txt)
+
+### Finding and remaining evidence
+
+Camera motion state publication, Push delivery through the DVR's HTTP acknowledgement, and DVR subscription renewal all worked after the time of the last reported Hik-Connect message. The user saw movement in DVR video around the later time, with no notification. Video alone does not identify whether that movement triggered a DVR alarm, and HTTP 2xx alone cannot confirm that a recorder stored or forwarded a notification. The DVR's local event record and refreshed Hik-Connect history for the same timestamp are needed to distinguish DVR event processing from notification delivery. No motion threshold, camera configuration, DVR setting, or firmware change was made during this follow-up.
+
+From the repository root, the retained diagnostics can be reused with the active Camera 1 SSH master. The two observers create only a temporary diagnostic PullPoint or attach a bounded trace that detaches automatically.
+
+```sh
+ssh -o BatchMode=yes -S ~/.ssh/nest-motion-cam1.sock -O check root@192.168.1.15
+python3 workspace/live-motion-investigation.9Hn8FM/pull-observe.py /tmp/nest-motion-pull-new.jsonl 90
+python3 workspace/live-motion-investigation.9Hn8FM/dvr-renew-observe.py /tmp/nest-dvr-renew-new.json
+```
 
 ---
 

@@ -1,0 +1,144 @@
+diff --git a/nest_rtsp/nest_audio.c b/nest_rtsp/nest_audio.c
+--- a/nest_rtsp/nest_audio.c
++++ b/nest_rtsp/nest_audio.c
+@@ -34,6 +34,8 @@
+ static snd_pcm_t *capture;
+ static snd_pcm_t *playback;
+ static size_t playback_pending;
++static size_t ramp_position;
++#define RAMP_FRAMES (HW_RATE * 5 / 1000)
+ 
+ static snd_pcm_t *open_pcm(int direction) {
+     snd_pcm_t *pcm = NULL;
+@@ -77,6 +79,8 @@
+     if (capture) snd_pcm_close(capture);
+     if (playback) snd_pcm_close(playback);
+     capture = playback = NULL;
++    playback_pending = 0;
++    ramp_position = 0;
+ }
+ 
+ static uint8_t pcm_to_mulaw(int sample) {
+@@ -108,18 +112,32 @@
+     return (size_t)n;
+ }
+ 
++static snd_pcm_sframes_t write_playback(const uint8_t *packet, size_t samples) {
++    int16_t pcm[AUDIO_PACKET_SAMPLES * HW_CHANNELS];
++    for (size_t i = 0; i < samples; i++) {
++        int sample = mulaw_to_pcm(packet[i]);
++        if (ramp_position + i < RAMP_FRAMES)
++            sample = sample * (int)(ramp_position + i + 1) / RAMP_FRAMES;
++        pcm[i * 2] = pcm[i * 2 + 1] = (int16_t)sample;
++    }
++    return snd_pcm_writei(playback, pcm, samples);
++}
++
+ size_t audio_play(const uint8_t *packet, size_t samples) {
+-    int16_t pcm[AUDIO_PACKET_SAMPLES * HW_CHANNELS];
+     if (!playback) return 0;
+     if (samples > AUDIO_PACKET_SAMPLES) samples = AUDIO_PACKET_SAMPLES;
+-    for (size_t i = 0; i < samples; i++)
+-        pcm[i * 2] = pcm[i * 2 + 1] = mulaw_to_pcm(packet[i]);
+-    snd_pcm_sframes_t n = snd_pcm_writei(playback, pcm, samples);
++    snd_pcm_sframes_t n = write_playback(packet, samples);
+     if (n == -EPIPE && snd_pcm_prepare(playback) >= 0) {
+         playback_pending = 0;
+-        n = snd_pcm_writei(playback, pcm, samples);
++        ramp_position = 0;
++        n = write_playback(packet, samples);
+     }
+     if (n <= 0) return 0;
++    /* ALSA may accept only part of the packet. */
++    if (ramp_position < RAMP_FRAMES) {
++        ramp_position += (size_t)n;
++        if (ramp_position > RAMP_FRAMES) ramp_position = RAMP_FRAMES;
++    }
+     if (snd_pcm_state(playback) == SNDRV_PCM_STATE_PREPARED)
+         playback_pending += (size_t)n;
+     else
+@@ -135,6 +153,7 @@
+ void audio_stop_playback(void) {
+     if (!playback) return;
+     playback_pending = 0;
++    ramp_position = 0;
+     snd_pcm_drop(playback);
+     snd_pcm_prepare(playback);
+ }
+diff --git a/tests/sound/asound.h b/tests/sound/asound.h
+new file mode 100644
+--- /dev/null
++++ b/tests/sound/asound.h
+@@ -0,0 +1,14 @@
++#ifndef MOCK_SOUND_ASOUND_H
++#define MOCK_SOUND_ASOUND_H
++typedef int snd_pcm_format_t;
++typedef int snd_pcm_access_t;
++typedef int snd_pcm_state_t;
++typedef unsigned long snd_pcm_uframes_t;
++typedef long snd_pcm_sframes_t;
++#define SNDRV_PCM_STREAM_PLAYBACK 0
++#define SNDRV_PCM_STREAM_CAPTURE  1
++#define SNDRV_PCM_FORMAT_S16_LE   2
++#define SNDRV_PCM_ACCESS_RW_INTERLEAVED 3
++#define SNDRV_PCM_STATE_PREPARED  2
++#define SNDRV_PCM_STATE_RUNNING   3
++#endif
+diff --git a/tests/test_speaker.c b/tests/test_speaker.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_speaker.c
+@@ -0,0 +1,53 @@
++/* Use -Itests with section garbage collection to stub the playback device. */
++#include <assert.h>
++#include <string.h>
++#include "../nest_rtsp/nest_audio.c"
++
++static int16_t first, last;
++static long result;
++static unsigned calls;
++
++snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *pcm, const void *data, snd_pcm_uframes_t n) {
++    const int16_t *samples = data;
++    assert(pcm == playback && n > 0);
++    first = samples[0];
++    last = samples[2 * n - 1];
++    for (size_t i = 0; i < n; i++) assert(samples[2*i] == samples[2*i + 1]);
++    calls++;
++    return result;
++}
++
++int snd_pcm_start(snd_pcm_t *pcm) { return pcm == playback ? 0 : -1; }
++int snd_pcm_prepare(snd_pcm_t *pcm) {
++    assert(pcm == playback);
++    result = 40;
++    return 0;
++}
++int snd_pcm_drop(snd_pcm_t *pcm) { return pcm == playback ? 0 : -1; }
++snd_pcm_state_t snd_pcm_state(snd_pcm_t *pcm) {
++    assert(pcm == playback);
++    return SNDRV_PCM_STATE_RUNNING;
++}
++
++int main(void) {
++    static int dummy;
++    playback = (snd_pcm_t *)&dummy;
++    uint8_t packet[40];
++    memset(packet, 0x80, sizeof(packet));
++    int full = mulaw_to_pcm(packet[0]);
++    result = -EAGAIN;
++    assert(audio_play(packet, 40) == 0);
++    result = 10;
++    assert(audio_play(packet, 40) == 10 && first == full / 40);
++    audio_start_pending();
++    result = 30;
++    assert(audio_play(packet + 10, 30) == 30 && first == full * 11 / 40 && last == full);
++    result = 40;
++    assert(audio_play(packet, 40) == 40 && first == full);
++    result = -EPIPE;
++    assert(audio_play(packet, 40) == 40 && first == full / 40 && calls == 6);
++    audio_stop_playback();
++    memset(packet, 0, sizeof(packet));
++    assert(audio_play(packet, 40) == 40 && first == -full / 40 && last == -full);
++    puts("PASS playback ramp, partial writes, recovery and restart");
++}
