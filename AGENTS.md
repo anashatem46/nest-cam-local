@@ -1,0 +1,7 @@
+# Native HomeKit project workflow
+
+Work on feature/native-homekit. Read HANDOVER.md when present and the HomeKit architecture, implementation and test records before edits. Inspect status and preserve unrelated staged, unstaged and untracked work. Keep the working Mac prototype and QR separate from native development. Never access or change either camera or the DVR without explicit owner authorization.
+
+After each completed milestone, review the diff and working tree, run relevant available tests, update local HANDOVER.md with results and remaining work, then make a meaningful atomic Git commit. Push reviewed checkpoints to the owner's existing GitHub fork on feature/native-homekit without waiting for routine confirmation. Verify the repository owner, fork parent, push URL, remote tip, outgoing commits and complete outgoing diff each time. Never push upstream, to main, or with force. Never open a pull request automatically.
+
+The development checkout can contain private history unrelated to the public fork. Never push private ancestry. In that case, use a clean worktree based on the verified fork feature tip and transfer only reviewed changes. Keep private handovers local where ignored, and include sanitized progress in the public documentation. Use a verified GitHub noreply address for public commits. Never commit credentials, pairing identities, QR codes, private keys, personal configuration or generated binaries. If publication is blocked, continue with local commits and report pending pushes.
