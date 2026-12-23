@@ -25,4 +25,6 @@ echo "=== 2. ARM1176 QEMU: test-camera.js (nest-hap-cam synthetic) ==="
 NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-camera.js
 echo "=== 3. ARM1176 QEMU: test-rtsp-ingest.js (nest-hap-cam RTSP + PCMU->Opus + Motion) ==="
 NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-rtsp-ingest.js
+echo "=== 4. ARM1176 QEMU: test-snapshot.js (nest-hap-cam live non-blocking >32 KiB JPEG + fail-closed) ==="
+NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-snapshot.js
 '

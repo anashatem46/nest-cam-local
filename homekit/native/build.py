@@ -334,26 +334,219 @@ if not only_light:
         '    HAPPlatformRunLoopRun();': '''    native_watch(&accessoryServer);
     HAPPlatformRunLoopRun();'''}, 'MainCam.c')
     ip_srv_cam = adapt(adk / 'HAP/HAPIPAccessoryServer.c', {
-        'static void post_resource(HAPIPSessionDescriptor* session HAP_UNUSED) {\n}': '''extern bool native_handle_resource(const char* reqBody, size_t reqLen, char* outBuf, size_t outCap, size_t* outLen);
+        'static void post_resource(HAPIPSessionDescriptor* session HAP_UNUSED) {\n}': '''static void handle_io_progression(HAPIPSessionDescriptor* session);
+extern bool native_resource_is_image_request(const char* body, size_t len);
+extern bool native_resource_is_live(void);
+extern void native_resource_get_synthetic_jpeg(const uint8_t** data, size_t* len);
+extern bool snapshot_client_fetch(void (*cb)(bool, const uint8_t*, size_t, void*), void* ctx);
+extern void snapshot_client_cancel(void);
+
+static HAPIPSessionDescriptor* g_res_session = NULL;
+static bool g_res_pending = false;
+static bool g_res_streaming = false;
+static const uint8_t* g_res_data = NULL;
+static size_t g_res_len = 0;
+static size_t g_res_off = 0;
+static char g_res_hdr[160];
+static size_t g_res_hdr_len = 0;
+static size_t g_res_hdr_off = 0;
+
+static void res_abort_session(HAPIPSessionDescriptor* session) {
+    if (session && session == g_res_session) {
+        g_res_session = NULL;
+        g_res_pending = false;
+        g_res_streaming = false;
+        g_res_data = NULL;
+        g_res_len = 0;
+        g_res_off = 0;
+        g_res_hdr_len = 0;
+        g_res_hdr_off = 0;
+        snapshot_client_cancel();
+    }
+}
+
+static bool res_pump_chunk(HAPIPSessionDescriptor* session) {
+    size_t rem_hdr = g_res_hdr_len - g_res_hdr_off;
+    size_t rem_body = g_res_len - g_res_off;
+    if (rem_hdr == 0 && rem_body == 0) {
+        return false;
+    }
+    HAPIPByteBufferClear(&session->outboundBuffer);
+    size_t chunk_cap = 16384;
+    size_t max_plain = session->outboundBuffer.capacity > 512 ? session->outboundBuffer.capacity - 512 : 1024;
+    if (chunk_cap > max_plain) {
+        chunk_cap = max_plain;
+    }
+    size_t used = 0;
+    if (rem_hdr > 0) {
+        size_t take = rem_hdr < (chunk_cap - used) ? rem_hdr : (chunk_cap - used);
+        HAPRawBufferCopyBytes(&session->outboundBuffer.data[used], &g_res_hdr[g_res_hdr_off], take);
+        g_res_hdr_off += take;
+        used += take;
+    }
+    if (rem_body > 0 && used < chunk_cap) {
+        size_t take = rem_body < (chunk_cap - used) ? rem_body : (chunk_cap - used);
+        HAPRawBufferCopyBytes(&session->outboundBuffer.data[used], &g_res_data[g_res_off], take);
+        g_res_off += take;
+        used += take;
+    }
+    session->outboundBuffer.position = used;
+    HAPIPByteBufferFlip(&session->outboundBuffer);
+    if (session->securitySession.type == kHAPIPSecuritySessionType_HAP && session->securitySession.isSecured) {
+        HAPIPSecurityProtocolEncryptData(
+                HAPNonnull(session->server), &session->securitySession._.hap, &session->outboundBuffer);
+    }
+    session->state = kHAPIPSessionState_Writing;
+    return true;
+}
+
+static void res_send_503(HAPIPSessionDescriptor* session, bool async_resume) {
+    static const char k503[] = "HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 0\\r\\n\\r\\n";
+    if (!async_resume) {
+        write_msg(&session->outboundBuffer, k503);
+        return;
+    }
+    HAPIPByteBufferClear(&session->outboundBuffer);
+    write_msg(&session->outboundBuffer, k503);
+    HAPIPByteBufferFlip(&session->outboundBuffer);
+    if (session->securitySession.type == kHAPIPSecuritySessionType_HAP && session->securitySession.isSecured) {
+        HAPIPSecurityProtocolEncryptData(
+                HAPNonnull(session->server), &session->securitySession._.hap, &session->outboundBuffer);
+    }
+    session->state = kHAPIPSessionState_Writing;
+    handle_io_progression(session);
+}
+
+static void res_start_jpeg_stream(
+        HAPIPSessionDescriptor* session, const uint8_t* jpeg, size_t len, bool async_resume) {
+    HAPError herr = HAPStringWithFormat(
+            g_res_hdr,
+            sizeof g_res_hdr,
+            "HTTP/1.1 200 OK\\r\\n"
+            "Content-Type: image/jpeg\\r\\n"
+            "Content-Length: %zu\\r\\n\\r\\n",
+            len);
+    if (herr) {
+        g_res_session = NULL;
+        res_send_503(session, async_resume);
+        return;
+    }
+    g_res_hdr_len = HAPStringGetNumBytes(g_res_hdr);
+    g_res_hdr_off = 0;
+    g_res_data = jpeg;
+    g_res_len = len;
+    g_res_off = 0;
+    g_res_streaming = true;
+    (void)res_pump_chunk(session);
+    if (async_resume) {
+        handle_io_progression(session);
+    }
+}
+
+static void on_res_snapshot_done(bool ok, const uint8_t* jpeg, size_t len, void* ctx) {
+    HAPIPSessionDescriptor* session = (HAPIPSessionDescriptor*) ctx;
+    if (!session || session != g_res_session || !g_res_pending) {
+        return;
+    }
+    g_res_pending = false;
+    if (!session->tcpStreamIsOpen || !session->server) {
+        g_res_session = NULL;
+        return;
+    }
+    if (!ok || !jpeg || len < 4) {
+        g_res_session = NULL;
+        res_send_503(session, true);
+        return;
+    }
+    res_start_jpeg_stream(session, jpeg, len, true);
+}
+
 static void post_resource(HAPIPSessionDescriptor* session) {
     if (!session->httpContentLength.isDefined ||
         session->httpContentLength.value > session->inboundBuffer.position - session->httpReaderPosition) {
         write_msg(&session->outboundBuffer, kHAPIPAccessoryServerResponse_BadRequest);
         return;
     }
-    size_t written = 0;
-    size_t avail = session->outboundBuffer.limit - session->outboundBuffer.position;
-    if (native_handle_resource(
-            &session->inboundBuffer.data[session->httpReaderPosition],
-            session->httpContentLength.value,
-            &session->outboundBuffer.data[session->outboundBuffer.position],
-            avail,
-            &written) && written <= avail) {
-        session->outboundBuffer.position += written;
-    } else {
+    const char* reqBody = &session->inboundBuffer.data[session->httpReaderPosition];
+    size_t reqLen = session->httpContentLength.value;
+    if (!native_resource_is_image_request(reqBody, reqLen)) {
         write_msg(&session->outboundBuffer, kHAPIPAccessoryServerResponse_BadRequest);
+        return;
     }
-}'''}, 'HAPIPAccessoryServerCam.c')
+    if (g_res_session != NULL) {
+        res_send_503(session, false);
+        return;
+    }
+    if (native_resource_is_live()) {
+        g_res_session = session;
+        g_res_pending = true;
+        if (!snapshot_client_fetch(on_res_snapshot_done, session)) {
+            g_res_session = NULL;
+            g_res_pending = false;
+            res_send_503(session, false);
+        }
+        return;
+    }
+    const uint8_t* jpeg = NULL;
+    size_t jlen = 0;
+    native_resource_get_synthetic_jpeg(&jpeg, &jlen);
+    if (!jpeg || jlen < 4) {
+        res_send_503(session, false);
+        return;
+    }
+    g_res_session = session;
+    res_start_jpeg_stream(session, jpeg, jlen, false);
+}''',
+        'static void CloseSession(HAPIPSessionDescriptor* session);':
+        'static void CloseSession(HAPIPSessionDescriptor* session);\nstatic void res_abort_session(HAPIPSessionDescriptor* session);',
+        '    HAPLogDebug(&logObject, "session:%p:closing", (const void*) session);':
+        '    HAPLogDebug(&logObject, "session:%p:closing", (const void*) session);\n    res_abort_session(session);',
+        '        if ((session->state == kHAPIPSessionState_Reading) && (session->inboundBuffer.position == 0) &&\n'
+        '            (session->numEventNotificationFlags > 0)) {':
+        '        if ((session->state == kHAPIPSessionState_Reading) && (session->inboundBuffer.position == 0) &&\n'
+        '            (session->numEventNotificationFlags > 0) && !(session == g_res_session && g_res_pending)) {',
+        '        if (session->accessorySerializationIsInProgress) {\n'
+        '            // Session is already prepared for writing\n'
+        '            HAPAssert(session->outboundBuffer.data);\n'
+        '            HAPAssert(session->outboundBuffer.position <= session->outboundBuffer.limit);\n'
+        '            HAPAssert(session->outboundBuffer.limit <= session->outboundBuffer.capacity);\n'
+        '            HAPAssert(session->state == kHAPIPSessionState_Writing);\n'
+        '        } else {':
+        '        if (session->accessorySerializationIsInProgress ||\n'
+        '            (session == g_res_session && (g_res_pending || g_res_streaming))) {\n'
+        '            // Session is already prepared for writing or awaiting async live snapshot\n'
+        '        } else {',
+        '            if (session->numEventNotificationFlags > 0) {\n'
+        '                HAPAssert(session->securitySession.type == kHAPIPSecuritySessionType_HAP);\n'
+        '                schedule_event_notifications(session->server);\n'
+        '            }':
+        '            if (session->numEventNotificationFlags > 0 && !(session == g_res_session && g_res_pending)) {\n'
+        '                HAPAssert(session->securitySession.type == kHAPIPSecuritySessionType_HAP);\n'
+        '                schedule_event_notifications(session->server);\n'
+        '            }',
+        '        HAPPlatformTCPStreamEvent interests = { .hasBytesAvailable = (session->state == kHAPIPSessionState_Reading),\n'
+        '                                                .hasSpaceAvailable = (session->state == kHAPIPSessionState_Writing) };\n'
+        '        if ((session->state == kHAPIPSessionState_Reading) || (session->state == kHAPIPSessionState_Writing)) {':
+        '        bool res_paused = (session == g_res_session && g_res_pending);\n'
+        '        HAPPlatformTCPStreamEvent interests = { .hasBytesAvailable = !res_paused && (session->state == kHAPIPSessionState_Reading),\n'
+        '                                                .hasSpaceAvailable = !res_paused && (session->state == kHAPIPSessionState_Writing) };\n'
+        '        if (!res_paused && ((session->state == kHAPIPSessionState_Reading) || (session->state == kHAPIPSessionState_Writing))) {',
+        '            } else if (session->accessorySerializationIsInProgress) {\n'
+        '                handle_accessory_serialization(session);\n'
+        '            } else {':
+        '            } else if (session->accessorySerializationIsInProgress) {\n'
+        '                handle_accessory_serialization(session);\n'
+        '            } else if (session == g_res_session && g_res_streaming) {\n'
+        '                if (!res_pump_chunk(session)) {\n'
+        '                    g_res_streaming = false;\n'
+        '                    g_res_session = NULL;\n'
+        '                    g_res_data = NULL;\n'
+        '                    g_res_len = 0;\n'
+        '                    HAPIPByteBufferClear(b);\n'
+        '                    handle_output_completion(session);\n'
+        '                }\n'
+        '            } else {',
+    }, 'HAPIPAccessoryServerCam.c')
     aes_icm_mbedtls = adapt(srtp / 'crypto/cipher/aes_icm_mbedtls.c', {
         '    case SRTP_AES_ICM_192_KEY_LEN_WSALT:\n'
         '        (*c)->algorithm = SRTP_AES_ICM_192;\n'
@@ -411,6 +604,7 @@ static void post_resource(HAPIPSessionDescriptor* session) {
         (src / 'state.c', 'state_cam.c.o', ['-DNATIVE_HAP_PORT=51930']),
         (src / 'camera.c', 'camera.c.o', []),
         (src / 'rtsp_client.c', 'rtsp_client.c.o', []),
+        (src / 'snapshot_client.c', 'snapshot_client.c.o', []),
         (media / 'relay.c', 'relay.c.o', []),
         (media / 'session.c', 'session.c.o', []),
         (aes_icm_mbedtls, 'srtp_aes_icm_mbedtls.c.o',

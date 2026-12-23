@@ -10,6 +10,7 @@
 #include "relay.h"
 #include "rtsp_client.h"
 #include "session.h"
+#include "snapshot_client.h"
 #include "srtp.h"
 
 #include <arpa/inet.h>
@@ -807,21 +808,17 @@ static bool find_json_image_request(const char *body, size_t len) {
     return strstr(tmp, "\"resource-type\"") != NULL && strstr(tmp, "\"image\"") != NULL;
 }
 
-bool native_handle_resource(const char *reqBody, size_t reqLen, char *outBuf, size_t outCap, size_t *outLen) {
-    if (!find_json_image_request(reqBody, reqLen))
-        return false;
-    char hdr[128];
-    int hlen = snprintf(hdr, sizeof hdr,
-                        "HTTP/1.1 200 OK\r\n"
-                        "Content-Type: image/jpeg\r\n"
-                        "Content-Length: %zu\r\n\r\n",
-                        (size_t)CAM_JPEG_LEN);
-    if (hlen <= 0 || (size_t)hlen + (size_t)CAM_JPEG_LEN > outCap)
-        return false;
-    memcpy(outBuf, hdr, (size_t)hlen);
-    memcpy(outBuf + hlen, cam_jpeg_data, CAM_JPEG_LEN);
-    *outLen = (size_t)hlen + (size_t)CAM_JPEG_LEN;
-    return true;
+bool native_resource_is_image_request(const char *reqBody, size_t reqLen) {
+    return find_json_image_request(reqBody, reqLen);
+}
+
+bool native_resource_is_live(void) {
+    return snapshot_client_enabled();
+}
+
+void native_resource_get_synthetic_jpeg(const uint8_t **data, size_t *len) {
+    *data = cam_jpeg_data;
+    *len = CAM_JPEG_LEN;
 }
 
 // ---- TLV8 helpers ----
@@ -1784,8 +1781,9 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
     }
     cam.srtp_ready = true;
     if (native_rtsp_conf) {
-        if (!rtsp_client_configure(native_rtsp_conf, on_rtsp_video_rtp, on_rtsp_audio_rtp, NULL)) {
-            fputs("Native HAP camera stopped: invalid or unsafe RTSP config\n", stderr);
+        if (!rtsp_client_configure(native_rtsp_conf, on_rtsp_video_rtp, on_rtsp_audio_rtp, NULL) ||
+            !snapshot_client_configure(native_rtsp_conf)) {
+            fputs("Native HAP camera stopped: invalid or unsafe RTSP/snapshot config\n", stderr);
             exit(1);
         }
         int oerr = 0;
@@ -1837,6 +1835,7 @@ void AppRelease(void) {
         cam.motion_timer = 0;
     }
     rtsp_client_shutdown();
+    snapshot_client_shutdown();
     if (cam.opus_enc) {
         opus_encoder_destroy(cam.opus_enc);
         cam.opus_enc = NULL;
