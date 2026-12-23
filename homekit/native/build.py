@@ -238,13 +238,14 @@ for module in ('AccessorySetup AccessorySetupDisplay AccessorySetupNFC '
     common_units.append(pal / ('HAPPlatform' + module + '.c'))
 for module in ('aes aesni bignum chacha20 chachapoly constant_time ecdh ecp ecp_curves '
                'hkdf md md5 pkcs5 platform_util poly1305 ripemd160 sha1 sha256 sha512 '
-               'ctr_drbg hmac_drbg entropy entropy_poll').split():
+               'ctr_drbg hmac_drbg entropy entropy_poll timing').split():
     common_units.append(tls / 'library' / (module + '.c'))
 
 cc = ([sys.executable, '-m', 'ziglang', 'cc', '-target', 'arm-linux-musleabi',
        '-mcpu=arm1176jz_s', '-mfloat-abi=soft'] if arm else ['clang', '-arch', 'x86_64'])
 base_flags = ['-Oz', '-ffunction-sections', '-fdata-sections', '-DIP=1',
               '-DHAP_LOG_LEVEL=0', '-DHAP_ENABLE_DEVELOPMENT_ONLY_CODE=0',
+              '-DMBEDTLS_NO_PLATFORM_ENTROPY',
               '-Wno-nullability-completeness', '-Wno-deprecated-declarations']
 base_includes = ['-I' + str(d) for d in [
     out, root, src, media, app, pal, adk / 'HAP', adk / 'PAL',
@@ -618,4 +619,12 @@ static void post_resource(HAPIPSessionDescriptor* session) {
         build_target('test-entropy', [
             (src / 'test-entropy.c', 'test-entropy.c.o', []),
             (src / 'state.c', 'state_cam.c.o', ['-DNATIVE_HAP_PORT=51930']),
+            (tls / 'library/entropy.c', 'entropy.c.o', []),
+            (tls / 'library/entropy_poll.c', 'entropy_poll.c.o', []),
+            (tls / 'library/timing.c', 'timing.c.o', []),
+            (tls / 'library/ctr_drbg.c', 'ctr_drbg.c.o', []),
+            (tls / 'library/sha512.c', 'sha512.c.o', []),
+            (tls / 'library/aes.c', 'aes.c.o', []),
+            (tls / 'library/aesni.c', 'aesni.c.o', []),
+            (tls / 'library/platform_util.c', 'platform_util.c.o', []),
         ])

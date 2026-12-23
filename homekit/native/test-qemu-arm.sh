@@ -27,4 +27,6 @@ echo "=== 3. ARM1176 QEMU: test-rtsp-ingest.js (nest-hap-cam RTSP + PCMU->Opus +
 NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-rtsp-ingest.js
 echo "=== 4. ARM1176 QEMU: test-snapshot.js (nest-hap-cam live non-blocking >32 KiB JPEG + fail-closed) ==="
 NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-snapshot.js
+echo "=== 5. ARM1176 QEMU: test-seed-lifecycle.js (host seed-file, drbg.seed rotation, negative/tamper checks) ==="
+NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-seed-lifecycle.js
 '

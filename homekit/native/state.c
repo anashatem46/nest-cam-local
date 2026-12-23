@@ -4,6 +4,9 @@
 #include "HAPPlatformKeyValueStore+Init.h"
 #include "HAPPlatformKeyValueStore+SDKDomains.h"
 #include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/platform_util.h"
+#include "mbedtls/sha512.h"
 #include "native.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -22,13 +25,19 @@
 #ifndef NATIVE_HAP_PORT
 #define NATIVE_HAP_PORT 51928
 #endif
+#define NATIVE_SEED_BYTES 64u
+
 struct in_addr bind_ip;
 uint16_t native_port = NATIVE_HAP_PORT;
 char native_serial[13];
 const char *native_rtsp_conf;
 const char *native_motion_file;
-static int dir;
+static int dir = -1;
+static int orig_cwd = -1;
 static bool initialize, enroll;
+static const char *seed_file_path;
+static bool has_host_seed;
+static uint8_t host_seed_buf[NATIVE_SEED_BYTES];
 static volatile sig_atomic_t stopping;
 
 // One private local store. The checksum covers version, serial and all ADK domains.
@@ -45,8 +54,34 @@ static struct {
     Entry entries[48];
 } state;
 
+static mbedtls_entropy_context g_ent;
+static mbedtls_ctr_drbg_context g_rng;
+static bool g_rng_ready;
+static struct {
+    bool armed;
+    bool initial_consumed;
+    uint8_t initial[NATIVE_SEED_BYTES];
+    uint8_t ratchet[64];
+} g_seed_src;
+
+static void zeroize_pending_host_seed(void) {
+    mbedtls_platform_zeroize(host_seed_buf, sizeof host_seed_buf);
+    has_host_seed = false;
+}
+
+static void native_rng_cleanup(void) {
+    zeroize_pending_host_seed();
+    mbedtls_platform_zeroize(&g_seed_src, sizeof g_seed_src);
+    if (g_rng_ready) {
+        mbedtls_ctr_drbg_free(&g_rng);
+        mbedtls_entropy_free(&g_ent);
+        g_rng_ready = false;
+    }
+}
+
 static void require(bool ok, const char *reason) {
     if (!ok) {
+        native_rng_cleanup();
         fprintf(stderr, "Native HAP stopped: %s\n", reason);
         exit(1);
     }
@@ -58,13 +93,102 @@ static void read_all(int fd, void *p, size_t n) {
         if (r < 0 && errno == EINTR)
             continue;
         require(r > 0, "short read");
-        n -= r;
+        n -= (size_t)r;
         p = (char *)p + r;
     }
     require(!close(fd), "close");
 }
 
-#ifndef __APPLE__
+static bool write_all_fd(int fd, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    while (n) {
+        ssize_t w = write(fd, b, n);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return false;
+        b += (size_t)w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+static bool is_degenerate_seed(const uint8_t *b, size_t n) {
+    if (!b || n < NATIVE_SEED_BYTES)
+        return true;
+    uint8_t first = b[0];
+    uint8_t diff = 0;
+    uint8_t nonzero = 0;
+    for (size_t i = 0; i < n; ++i) {
+        diff |= (uint8_t)(b[i] ^ first);
+        nonzero |= b[i];
+    }
+    return nonzero == 0 || diff == 0;
+}
+
+static bool read_seed_file_at(int base_fd, const char *path, uint8_t out[NATIVE_SEED_BYTES]) {
+    if (base_fd < 0 || !path || !path[0])
+        return false;
+    int fd = openat(base_fd, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || (st.st_mode & 0777) != 0600 || st.st_size != NATIVE_SEED_BYTES) {
+        if (fd >= 0)
+            close(fd);
+        return false;
+    }
+    size_t got = 0;
+    while (got < NATIVE_SEED_BYTES) {
+        ssize_t r = read(fd, out + got, NATIVE_SEED_BYTES - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0) {
+            close(fd);
+            mbedtls_platform_zeroize(out, NATIVE_SEED_BYTES);
+            return false;
+        }
+        got += (size_t)r;
+    }
+    if (close(fd) != 0 || is_degenerate_seed(out, NATIVE_SEED_BYTES)) {
+        mbedtls_platform_zeroize(out, NATIVE_SEED_BYTES);
+        return false;
+    }
+    return true;
+}
+
+static bool consume_seed_file_at(int base_fd, const char *path) {
+    if (base_fd < 0 || !path || !path[0])
+        return false;
+    // Best-effort zero-overwrite in place before mandatory unlink.
+    int fd = openat(base_fd, path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+            st.st_uid == geteuid() && st.st_size == NATIVE_SEED_BYTES) {
+            uint8_t zeros[NATIVE_SEED_BYTES];
+            memset(zeros, 0, sizeof zeros);
+            (void)write_all_fd(fd, zeros, sizeof zeros);
+            (void)fsync(fd);
+        }
+        (void)close(fd);
+    }
+    return unlinkat(base_fd, path, 0) == 0;
+}
+
+static bool commit_drbg_seed(const uint8_t seed[NATIVE_SEED_BYTES]) {
+    int fd = open("drbg.seed.new", O_CREAT | O_TRUNC | O_NOFOLLOW | O_WRONLY, 0600);
+    if (fd < 0)
+        return false;
+    bool ok = write_all_fd(fd, seed, NATIVE_SEED_BYTES) && !fsync(fd);
+    if (close(fd) != 0)
+        ok = false;
+    if (!ok || rename("drbg.seed.new", "drbg.seed") != 0 || fsync(dir) != 0) {
+        (void)unlink("drbg.seed.new");
+        return false;
+    }
+    return true;
+}
+
 int native_read_entropy_fd(int fd, unsigned char *bytes, size_t n, int timeout_ms) {
     struct timespec start, now;
     if (fd < 0 || clock_gettime(CLOCK_MONOTONIC, &start) != 0)
@@ -79,6 +203,8 @@ int native_read_entropy_fd(int fd, unsigned char *bytes, size_t n, int timeout_m
         if (r < 0 && errno == EINTR)
             continue;
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (timeout_ms <= 0)
+                return -1;
             if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
                 return -1;
             int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
@@ -99,35 +225,212 @@ int native_read_entropy_fd(int fd, unsigned char *bytes, size_t n, int timeout_m
     return 0;
 }
 
-static int entropy(void *ctx, unsigned char *bytes, size_t n) {
-    (void)ctx;
+static bool read_chr_device(const char *dev, uint8_t *out, size_t n, int timeout_ms) {
+    int fd = open(dev, O_RDONLY | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        if (fd >= 0)
+            close(fd);
+        return false;
+    }
+    int rc = native_read_entropy_fd(fd, out, n, timeout_ms);
+    if (close(fd) != 0)
+        return false;
+    return rc == 0;
+}
+
+static size_t read_dev_random_opportunistic(uint8_t *out, size_t max_n) {
     int fd = open("/dev/random", O_RDONLY | O_NONBLOCK);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
         if (fd >= 0)
             close(fd);
-        return -1;
+        return 0;
     }
-    int rc = native_read_entropy_fd(fd, bytes, n, 10000);
-    if (close(fd) != 0)
-        return -1;
-    return rc;
+    ssize_t r = read(fd, out, max_n);
+    (void)close(fd);
+    return r > 0 ? (size_t)r : 0;
+}
+
+static int weak_os_entropy_source(void *data, unsigned char *output, size_t len, size_t *olen) {
+    (void)data;
+    *olen = 0;
+    if (!len)
+        return 0;
+#ifdef __APPLE__
+    arc4random_buf(output, len);
+    *olen = len;
+    return 0;
+#else
+    if (!read_chr_device("/dev/urandom", output, len, 1000))
+        return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+    *olen = len;
+    return 0;
+#endif
+}
+
+#ifdef __APPLE__
+static int strong_os_entropy_source(void *data, unsigned char *output, size_t len, size_t *olen) {
+    (void)data;
+    arc4random_buf(output, len);
+    *olen = len;
+    return 0;
+}
+#else
+static int strong_os_entropy_source(void *data, unsigned char *output, size_t len, size_t *olen) {
+    (void)data;
+    *olen = 0;
+    if (!read_chr_device("/dev/random", output, len, 10000))
+        return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+    *olen = len;
+    return 0;
 }
 #endif
 
-void HAPPlatformRandomNumberFill(void *bytes, size_t n) {
-#ifdef __APPLE__
-    arc4random_buf(bytes, n);
-#else
-    static mbedtls_ctr_drbg_context rng;
-    static bool ready;
-    if (!ready) {
-        mbedtls_ctr_drbg_init(&rng);
-        require(!mbedtls_ctr_drbg_seed(&rng, entropy, NULL, NULL, 0), "random seed");
-        ready = true;
+// Forward-secure strong entropy source backed by an explicit validated 64-byte CSPRNG seed.
+// First poll consumes and zeroizes the input seed; any subsequent CTR-DRBG automatic reseed
+// derives fresh output by ratcheting a SHA-512 state mixed with OS urandom, opportunistic
+// /dev/random, and monotonic clock jitter.
+static int seeded_entropy_source(void *data, unsigned char *output, size_t len, size_t *olen) {
+    (void)data;
+    *olen = 0;
+    if (!g_seed_src.armed || len < NATIVE_SEED_BYTES)
+        return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+
+    if (!g_seed_src.initial_consumed) {
+        memcpy(output, g_seed_src.initial, NATIVE_SEED_BYTES);
+        mbedtls_sha512_context sha;
+        mbedtls_sha512_init(&sha);
+        bool ok = !mbedtls_sha512_starts_ret(&sha, 0) &&
+                  !mbedtls_sha512_update_ret(&sha, g_seed_src.initial, NATIVE_SEED_BYTES) &&
+                  !mbedtls_sha512_update_ret(&sha, (const unsigned char *)"nest-drbg-ratchet-v1", 20) &&
+                  !mbedtls_sha512_finish_ret(&sha, g_seed_src.ratchet);
+        mbedtls_sha512_free(&sha);
+        mbedtls_platform_zeroize(g_seed_src.initial, sizeof g_seed_src.initial);
+        g_seed_src.initial_consumed = true;
+        if (!ok)
+            return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+        *olen = NATIVE_SEED_BYTES;
+        return 0;
     }
-    require(!mbedtls_ctr_drbg_random(&rng, bytes, n), "random generation");
-#endif
+
+    // Automatic reseed path: mix forward-ratcheted state + OS urandom + opportunistic /dev/random + clock
+    uint8_t mix[32];
+    size_t mix_len = 0;
+    if (weak_os_entropy_source(NULL, mix, sizeof mix, &mix_len) != 0 || mix_len != sizeof mix) {
+        mbedtls_platform_zeroize(mix, sizeof mix);
+        return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+    }
+    uint8_t opp[32];
+    size_t opp_len = read_dev_random_opportunistic(opp, sizeof opp);
+    struct timespec mono = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &mono);
+
+    uint8_t next_ratchet[64];
+    mbedtls_sha512_context sha;
+    mbedtls_sha512_init(&sha);
+    bool ok = !mbedtls_sha512_starts_ret(&sha, 0) &&
+              !mbedtls_sha512_update_ret(&sha, g_seed_src.ratchet, sizeof g_seed_src.ratchet) &&
+              !mbedtls_sha512_update_ret(&sha, mix, sizeof mix) &&
+              !mbedtls_sha512_update_ret(&sha, opp, opp_len) &&
+              !mbedtls_sha512_update_ret(&sha, (const unsigned char *)&mono, sizeof mono) &&
+              !mbedtls_sha512_update_ret(&sha, (const unsigned char *)"out", 3) &&
+              !mbedtls_sha512_finish_ret(&sha, output);
+    mbedtls_sha512_free(&sha);
+
+    if (ok) {
+        mbedtls_sha512_init(&sha);
+        ok = !mbedtls_sha512_starts_ret(&sha, 0) &&
+             !mbedtls_sha512_update_ret(&sha, g_seed_src.ratchet, sizeof g_seed_src.ratchet) &&
+             !mbedtls_sha512_update_ret(&sha, mix, sizeof mix) &&
+             !mbedtls_sha512_update_ret(&sha, opp, opp_len) &&
+             !mbedtls_sha512_update_ret(&sha, (const unsigned char *)"nxt", 3) &&
+             !mbedtls_sha512_finish_ret(&sha, next_ratchet);
+        mbedtls_sha512_free(&sha);
+    }
+    if (ok) {
+        memcpy(g_seed_src.ratchet, next_ratchet, sizeof g_seed_src.ratchet);
+        *olen = NATIVE_SEED_BYTES;
+    }
+    mbedtls_platform_zeroize(mix, sizeof mix);
+    mbedtls_platform_zeroize(opp, sizeof opp);
+    mbedtls_platform_zeroize(next_ratchet, sizeof next_ratchet);
+    return ok ? 0 : MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+}
+
+static void native_rng_init(bool use_explicit_seed, uint8_t *seed_bytes) {
+    if (g_rng_ready)
+        return;
+
+    static bool atexit_done;
+    if (!atexit_done) {
+        (void)atexit(native_rng_cleanup);
+        atexit_done = true;
+    }
+
+    mbedtls_entropy_init(&g_ent);
+    mbedtls_ctr_drbg_init(&g_rng);
+
+    if (use_explicit_seed) {
+        require(seed_bytes && !is_degenerate_seed(seed_bytes, NATIVE_SEED_BYTES), "invalid seed");
+        memset(&g_seed_src, 0, sizeof g_seed_src);
+        memcpy(g_seed_src.initial, seed_bytes, NATIVE_SEED_BYTES);
+        mbedtls_platform_zeroize(seed_bytes, NATIVE_SEED_BYTES);
+        g_seed_src.armed = true;
+        g_seed_src.initial_consumed = false;
+        require(!mbedtls_entropy_add_source(&g_ent, seeded_entropy_source, &g_seed_src,
+                                            NATIVE_SEED_BYTES, MBEDTLS_ENTROPY_SOURCE_STRONG),
+                "entropy source");
+        require(!mbedtls_entropy_add_source(&g_ent, weak_os_entropy_source, NULL,
+                                            32, MBEDTLS_ENTROPY_SOURCE_WEAK),
+                "mixing source");
+    } else {
+        require(!mbedtls_entropy_add_source(&g_ent, strong_os_entropy_source, NULL,
+                                            48, MBEDTLS_ENTROPY_SOURCE_STRONG),
+                "os entropy source");
+    }
+
+    // Personalization: domain tag + timestamps + PID + any opportunistic /dev/random bytes.
+    struct {
+        char tag[16];
+        struct timespec mono;
+        struct timespec real;
+        pid_t pid;
+        uint8_t opp[32];
+        size_t opp_len;
+    } pers;
+    memset(&pers, 0, sizeof pers);
+    memcpy(pers.tag, "nest-hap-drbg-1", 15);
+    (void)clock_gettime(CLOCK_MONOTONIC, &pers.mono);
+    (void)clock_gettime(CLOCK_REALTIME, &pers.real);
+    pers.pid = getpid();
+    pers.opp_len = read_dev_random_opportunistic(pers.opp, sizeof pers.opp);
+
+    int rc = mbedtls_ctr_drbg_seed(&g_rng, mbedtls_entropy_func, &g_ent,
+                                   (const unsigned char *)&pers, sizeof pers);
+    mbedtls_platform_zeroize(&pers, sizeof pers);
+    if (rc != 0) {
+        mbedtls_ctr_drbg_free(&g_rng);
+        mbedtls_entropy_free(&g_ent);
+        require(false, "random seed");
+    }
+    g_rng_ready = true;
+
+    // Rotate persisted drbg.seed immediately so no two boots ever reuse seed material.
+    if (use_explicit_seed) {
+        uint8_t next_seed[NATIVE_SEED_BYTES];
+        int grc = mbedtls_ctr_drbg_random(&g_rng, next_seed, sizeof next_seed);
+        bool ok = (grc == 0) && !is_degenerate_seed(next_seed, sizeof next_seed) &&
+                  commit_drbg_seed(next_seed);
+        mbedtls_platform_zeroize(next_seed, sizeof next_seed);
+        require(ok, "cannot commit drbg seed");
+    }
+}
+
+void HAPPlatformRandomNumberFill(void *bytes, size_t n) {
+    if (!g_rng_ready)
+        native_rng_init(false, NULL);
+    require(!mbedtls_ctr_drbg_random(&g_rng, bytes, n), "random generation");
 }
 
 static void checksum(uint8_t digest[32]) {
@@ -222,11 +525,20 @@ static void stop(int sig) { stopping = 1; }
 
 void native_open(int argc, char **argv) {
     require(argc >= 3,
-            "usage: nest-hap NEW_DIRECTORY --init | DIRECTORY PRIVATE_IPV4 [--enroll] [--rtsp FILE] [--motion-file FILE]");
+            "usage: nest-hap NEW_DIRECTORY --init [--seed-file FILE] | DIRECTORY PRIVATE_IPV4 [--enroll] [--rtsp FILE] [--motion-file FILE] [--seed-file FILE]");
     umask(077);
     require(!setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0}), "core limit");
-    initialize = argc == 3 && !strcmp(argv[2], "--init");
-    if (!initialize) {
+    initialize = !strcmp(argv[2], "--init");
+    if (initialize) {
+        for (int i = 3; i < argc; ++i) {
+            if (!strcmp(argv[i], "--seed-file") && i + 1 < argc) {
+                require(!seed_file_path, "duplicate --seed-file");
+                seed_file_path = argv[++i];
+            } else {
+                require(false, "unknown or incomplete option");
+            }
+        }
+    } else {
         for (int i = 3; i < argc; ++i) {
             if (!strcmp(argv[i], "--enroll")) {
                 enroll = true;
@@ -234,11 +546,25 @@ void native_open(int argc, char **argv) {
                 native_rtsp_conf = argv[++i];
             } else if (!strcmp(argv[i], "--motion-file") && i + 1 < argc) {
                 native_motion_file = argv[++i];
+            } else if (!strcmp(argv[i], "--seed-file") && i + 1 < argc) {
+                require(!seed_file_path, "duplicate --seed-file");
+                seed_file_path = argv[++i];
             } else {
                 require(false, "unknown or incomplete option");
             }
         }
     }
+
+    orig_cwd = open(".", O_RDONLY | O_DIRECTORY);
+    require(orig_cwd >= 0, "working directory");
+
+    // Validate and read explicit --seed-file BEFORE creating/modifying any state directory.
+    if (seed_file_path) {
+        require(read_seed_file_at(orig_cwd, seed_file_path, host_seed_buf),
+                "invalid or unsafe seed file");
+        has_host_seed = true;
+    }
+
     if (initialize)
         require(!mkdir(argv[1], 0700), "need a new directory");
     dir = open(argv[1], O_DIRECTORY | O_NOFOLLOW | O_RDONLY);
@@ -248,6 +574,7 @@ void native_open(int argc, char **argv) {
             "unsafe or busy private directory");
     if (initialize)
         return;
+
     require(inet_pton(AF_INET, argv[2], &bind_ip) == 1, "IPv4 required");
     uint32_t ip = ntohl(bind_ip.s_addr);
     require(ip == 0x7f000001 || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8,
@@ -264,6 +591,29 @@ void native_open(int argc, char **argv) {
         require(state.entries[i].length <= 400, "invalid entry");
     for (size_t i = 0; i < 6; ++i)
         snprintf(native_serial + 2 * i, 3, "%02X", state.serial[i]);
+
+    // Clean up any leftover atomic temp seed file from an interrupted prior rotation.
+    (void)unlink("drbg.seed.new");
+
+    if (has_host_seed) {
+        native_rng_init(true, host_seed_buf);
+        has_host_seed = false;
+        require(consume_seed_file_at(orig_cwd, seed_file_path), "cannot consume seed file");
+    } else {
+        // Check for a persisted rotated seed inside the private 0700 state directory.
+        struct stat sst;
+        if (lstat("drbg.seed", &sst) == 0) {
+            uint8_t persisted[NATIVE_SEED_BYTES];
+            require(read_seed_file_at(dir, "drbg.seed", persisted), "invalid or unsafe drbg seed");
+            native_rng_init(true, persisted);
+        } else {
+            require(errno == ENOENT, "cannot inspect drbg seed");
+            native_rng_init(false, NULL);
+        }
+    }
+    (void)close(orig_cwd);
+    orig_cwd = -1;
+
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
     signal(SIGPIPE, SIG_IGN);
@@ -278,6 +628,12 @@ void native_setup(HAPPlatformKeyValueStoreRef s) {
             }
         require(enroll, "unpaired, use --enroll to open setup");
         return;
+    }
+    if (has_host_seed) {
+        native_rng_init(true, host_seed_buf);
+        has_host_seed = false;
+    } else {
+        native_rng_init(false, NULL);
     }
     state.version = 1;
     HAPPlatformRandomNumberFill(state.serial, sizeof state.serial);
@@ -297,7 +653,19 @@ void native_setup(HAPPlatformKeyValueStoreRef s) {
             "provision");
     initialize = false;
     commit();
+    if (seed_file_path) {
+        if (!consume_seed_file_at(orig_cwd, seed_file_path)) {
+            (void)unlink("state");
+            (void)unlink("drbg.seed");
+            require(false, "cannot consume seed file");
+        }
+    }
+    if (orig_cwd >= 0) {
+        (void)close(orig_cwd);
+        orig_cwd = -1;
+    }
     puts(code.stringValue);
+    native_rng_cleanup();
     exit(0);
 }
 
@@ -317,8 +685,14 @@ static void tick(HAPPlatformTimerRef ref, void *ctx) {
     }
     bool current = HAPAccessoryServerIsPaired(server);
     if (stopping || (!current && (paired || !enroll || HAPPlatformClockGetCurrent() >= deadline))) {
-        HAPAccessoryServerStop(server);
-        HAPPlatformRunLoopStop();
+        if (HAPAccessoryServerGetState(server) == kHAPAccessoryServerState_Running)
+            HAPAccessoryServerStop(server);
+        if (HAPAccessoryServerGetState(server) == kHAPAccessoryServerState_Idle) {
+            HAPPlatformRunLoopStop();
+            return;
+        }
+        HAPPlatformTimerRef next;
+        require(!HAPPlatformTimerRegister(&next, HAPPlatformClockGetCurrent() + 50, tick, ctx), "timer");
         return;
     }
     if (current != paired || !ref)

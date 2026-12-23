@@ -2,6 +2,8 @@
 // Verifies bounded poll() trickle recovery on EAGAIN, fail-closed timeout on stalled
 // entropy, fail-closed EOF/invalid fd, and real /dev/random S_ISCHR reading without
 // weakening production entropy policy.
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -14,6 +16,13 @@
 #include <unistd.h>
 
 extern int native_read_entropy_fd(int fd, unsigned char *bytes, size_t n, int timeout_ms);
+
+static int dummy_weak_src(void *data, unsigned char *output, size_t len, size_t *olen) {
+    (void)data;
+    memset(output, 0x42, len);
+    *olen = len;
+    return 0;
+}
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -101,6 +110,18 @@ int main(void) {
         acc |= buf[i];
     assert(acc != 0);
 
-    puts("ARM1176 entropy handling test passed (EAGAIN poll trickle, fail-closed timeout/EOF, /dev/random S_ISCHR)");
+    // 6. Verify MBEDTLS_NO_PLATFORM_ENTROPY: no implicit /dev/urandom strong source,
+    //    and a WEAK source alone MUST fail closed (never silently downgrade).
+    mbedtls_entropy_context ent;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_entropy_init(&ent);
+    mbedtls_ctr_drbg_init(&drbg);
+    assert(mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &ent, NULL, 0) != 0);
+    assert(mbedtls_entropy_add_source(&ent, dummy_weak_src, NULL, 32, MBEDTLS_ENTROPY_SOURCE_WEAK) == 0);
+    assert(mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &ent, NULL, 0) != 0);
+    mbedtls_ctr_drbg_free(&drbg);
+    mbedtls_entropy_free(&ent);
+
+    puts("ARM1176 entropy handling test passed (EAGAIN poll trickle, fail-closed timeout/EOF, /dev/random S_ISCHR, MBEDTLS_NO_PLATFORM_ENTROPY no-downgrade)");
     return 0;
 }
