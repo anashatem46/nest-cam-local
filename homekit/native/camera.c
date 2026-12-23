@@ -6,7 +6,9 @@
 #include "HAPPlatformRunLoop+Init.h"
 #include "cam_fixtures.h"
 #include "native.h"
+#include "opus.h"
 #include "relay.h"
+#include "rtsp_client.h"
 #include "session.h"
 #include "srtp.h"
 
@@ -42,6 +44,9 @@
 #define kIID_Microphone                     ((uint64_t)0x0050)
 #define kIID_Microphone_Mute                ((uint64_t)0x0051)
 
+#define kIID_MotionSensor                   ((uint64_t)0x0060)
+#define kIID_MotionSensor_Detected          ((uint64_t)0x0061)
+
 // Camera characteristic UUIDs defined in ADK HAPCharacteristicTypes.c (omitted from public header).
 extern const HAPUUID kHAPCharacteristicType_SupportedVideoStreamConfiguration;
 extern const HAPUUID kHAPCharacteristicType_SupportedAudioStreamConfiguration;
@@ -71,11 +76,13 @@ extern const HAPService pairingService;
 static const HAPService cameraRTPService0;
 static const HAPService cameraRTPService1;
 static const HAPService microphoneService;
+static const HAPService motionSensorService;
 static const HAPTLV8Characteristic camera0StreamingStatusChar;
 static const HAPTLV8Characteristic camera1StreamingStatusChar;
 static const HAPUInt8Characteristic camera0ActiveChar;
 static const HAPUInt8Characteristic camera1ActiveChar;
 static const HAPBoolCharacteristic microphoneMuteChar;
+static const HAPBoolCharacteristic motionDetectedChar;
 
 static HAPAccessory cameraAccessory;
 
@@ -207,6 +214,7 @@ static struct {
     HAPPlatformKeyValueStoreRef kv;
     bool active[2];
     bool mic_mute;
+    bool motion_detected;
     session_pool pool;
     pending_setup_t pending[2];
     cam_transport_t transports[2];
@@ -215,12 +223,17 @@ static struct {
     HAPPlatformTimerRef frame_timer;
     HAPPlatformTimerRef audio_timer;
     HAPPlatformTimerRef sweep_timer;
+    HAPPlatformTimerRef motion_timer;
     relay_source video_src;
     uint32_t src_ts;
     uint16_t src_seq;
     size_t au_idx;
     size_t nal_cursor;
     size_t opus_cursor;
+    OpusEncoder *opus_enc;
+    int16_t pcm8_buf[160];
+    size_t pcm8_len;
+    int16_t pcm8_prev;
     bool srtp_ready;
     bool stopping;
 } cam;
@@ -629,7 +642,93 @@ static void audio_tick(HAPPlatformTimerRef timer, void *ctx) {
     }
 }
 
+// ---- G.711 mu-law (8 kHz) -> 16 kHz PCM16 -> fixed-point Opus + RTSP callbacks ----
+
+static int16_t ulaw_to_pcm16(uint8_t u) {
+    u = (uint8_t)~u;
+    int t = ((u & 0x0f) << 3) + 0x84;
+    t <<= ((u & 0x70) >> 4);
+    return (int16_t)((u & 0x80) ? (0x84 - t) : (t - 0x84));
+}
+
+static void on_rtsp_video_rtp(const uint8_t *rtp, size_t len, void *ctx) {
+    (void)ctx;
+    if (cam.stopping || !any_active_stream())
+        return;
+    if (relay_feed(&cam.video_src, rtp, len) != READY)
+        return;
+    HAPTime now = HAPPlatformClockGetCurrent();
+    for (int i = 0; i < 2; ++i) {
+        stream_slot *s = &cam.pool.slots[i];
+        if (!s->playing || !s->transport)
+            continue;
+        cam_transport_t *t = (cam_transport_t *)s->transport;
+        if (t->suspended)
+            continue;
+        if (now >= t->next_rtcp_ms)
+            send_rtcp_sr(t, now);
+        (void)relay_emit(&cam.video_src, &s->video, srtp_video_out, t);
+    }
+}
+
+static void on_rtsp_audio_rtp(const uint8_t *rtp, size_t len, void *ctx) {
+    (void)ctx;
+    if (cam.stopping || !cam.opus_enc || !any_active_stream() || len <= 12)
+        return;
+    if ((rtp[0] & 0xc0) != 0x80 || (rtp[1] & 0x7f) != 0) // PT 0 = PCMU/8000
+        return;
+    size_t csrc_bytes = (size_t)(rtp[0] & 0x0f) * 4;
+    if (12 + csrc_bytes >= len)
+        return;
+    const uint8_t *src = rtp + 12 + csrc_bytes;
+    size_t n = len - (12 + csrc_bytes);
+    HAPTime now = HAPPlatformClockGetCurrent();
+
+    for (size_t k = 0; k < n; ++k) {
+        cam.pcm8_buf[cam.pcm8_len++] = ulaw_to_pcm16(src[k]);
+        if (cam.pcm8_len == 160) {
+            // Linear 2x upsample (8 kHz -> 16 kHz, 160 -> 320 samples = 20 ms)
+            int16_t pcm16k[320];
+            int16_t prev = cam.pcm8_prev;
+            for (size_t j = 0; j < 160; ++j) {
+                int16_t cur = cam.pcm8_buf[j];
+                pcm16k[2 * j] = (int16_t)(((int32_t)prev + (int32_t)cur) >> 1);
+                pcm16k[2 * j + 1] = cur;
+                prev = cur;
+            }
+            cam.pcm8_prev = prev;
+            cam.pcm8_len = 0;
+
+            uint8_t opus_pkt[250];
+            opus_int32 encoded = opus_encode(cam.opus_enc, pcm16k, 320, opus_pkt, (opus_int32)sizeof opus_pkt);
+            if (encoded >= 2 && !cam.mic_mute) {
+                for (int i = 0; i < 2; ++i) {
+                    stream_slot *s = &cam.pool.slots[i];
+                    if (!s->playing || !s->transport)
+                        continue;
+                    cam_transport_t *t = (cam_transport_t *)s->transport;
+                    if (!t->suspended)
+                        send_audio_opus_frame(t, opus_pkt, (size_t)encoded, now);
+                }
+            }
+        }
+    }
+}
+
 static void update_frame_timer(void) {
+    if (rtsp_client_enabled()) {
+        if (any_active_stream()) {
+            if (!cam.video_src.initialized)
+                memset(&cam.video_src, 0, sizeof cam.video_src);
+            rtsp_client_start();
+        } else {
+            rtsp_client_stop();
+            memset(&cam.video_src, 0, sizeof cam.video_src);
+            cam.pcm8_len = 0;
+            cam.pcm8_prev = 0;
+        }
+        return;
+    }
     if (any_active_stream()) {
         HAPTime now = HAPPlatformClockGetCurrent();
         if (!cam.frame_timer) {
@@ -653,6 +752,29 @@ static void update_frame_timer(void) {
             cam.audio_timer = 0;
         }
     }
+}
+
+static void motion_tick(HAPPlatformTimerRef timer, void *ctx) {
+    (void)timer;
+    (void)ctx;
+    cam.motion_timer = 0;
+    if (cam.stopping || !native_motion_file)
+        return;
+    int fd = open(native_motion_file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        char buf[64];
+        ssize_t n = read(fd, buf, sizeof buf);
+        close(fd);
+        bool active = false;
+        if (n > 0 && motion_parse(buf, (size_t)n, &active) && active != cam.motion_detected) {
+            cam.motion_detected = active;
+            if (cam.server) {
+                HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic *)&motionDetectedChar,
+                                             &motionSensorService, &cameraAccessory);
+            }
+        }
+    }
+    (void)HAPPlatformTimerRegister(&cam.motion_timer, HAPPlatformClockGetCurrent() + 250, motion_tick, NULL);
 }
 
 static void sweep_tick(HAPPlatformTimerRef timer, void *ctx) {
@@ -1445,6 +1567,16 @@ static HAPError handle_mic_mute_write(HAPAccessoryServerRef *server,
     return kHAPError_None;
 }
 
+static HAPError handle_motion_detected_read(HAPAccessoryServerRef *server,
+                                            const HAPBoolCharacteristicReadRequest *req,
+                                            bool *value, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    *value = cam.motion_detected;
+    return kHAPError_None;
+}
+
 // ---- Attribute Database Definitions ----
 
 #define DEFINE_CAMERA_RTP_CHARS(N, BASE_IID) \
@@ -1541,6 +1673,22 @@ static const HAPService microphoneService = {
     .characteristics = (const HAPCharacteristic *const[]) { &microphoneMuteChar, NULL }
 };
 
+static const HAPBoolCharacteristic motionDetectedChar = {
+    .format = kHAPCharacteristicFormat_Bool,
+    .iid = kIID_MotionSensor_Detected,
+    .characteristicType = &kHAPCharacteristicType_MotionDetected,
+    .debugDescription = kHAPCharacteristicDebugDescription_MotionDetected,
+    .properties = { .readable = true, .supportsEventNotification = true },
+    .callbacks = { .handleRead = handle_motion_detected_read }
+};
+
+static const HAPService motionSensorService = {
+    .iid = kIID_MotionSensor,
+    .serviceType = &kHAPServiceType_MotionSensor,
+    .debugDescription = kHAPServiceDebugDescription_MotionSensor,
+    .characteristics = (const HAPCharacteristic *const[]) { &motionDetectedChar, NULL }
+};
+
 static HAPAccessory cameraAccessory = {
     .aid = 1,
     .category = kHAPAccessoryCategory_IPCameras,
@@ -1557,6 +1705,7 @@ static HAPAccessory cameraAccessory = {
         &cameraRTPService0,
         &cameraRTPService1,
         &microphoneService,
+        &motionSensorService,
         NULL
     },
     .callbacks = { .identify = handle_identify }
@@ -1634,7 +1783,26 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
         exit(1);
     }
     cam.srtp_ready = true;
+    if (native_rtsp_conf) {
+        if (!rtsp_client_configure(native_rtsp_conf, on_rtsp_video_rtp, on_rtsp_audio_rtp, NULL)) {
+            fputs("Native HAP camera stopped: invalid or unsafe RTSP config\n", stderr);
+            exit(1);
+        }
+        int oerr = 0;
+        cam.opus_enc = opus_encoder_create(16000, 1, OPUS_APPLICATION_VOIP, &oerr);
+        if (!cam.opus_enc || oerr != OPUS_OK) {
+            fputs("Native HAP camera stopped: opus_encoder_create failed\n", stderr);
+            exit(1);
+        }
+        opus_encoder_ctl(cam.opus_enc, OPUS_SET_BITRATE(24000));
+        opus_encoder_ctl(cam.opus_enc, OPUS_SET_COMPLEXITY(2));
+        opus_encoder_ctl(cam.opus_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+        opus_encoder_ctl(cam.opus_enc, OPUS_SET_VBR(1));
+    }
     (void)HAPPlatformTimerRegister(&cam.sweep_timer, HAPPlatformClockGetCurrent() + 1000, sweep_tick, NULL);
+    if (native_motion_file) {
+        (void)HAPPlatformTimerRegister(&cam.motion_timer, HAPPlatformClockGetCurrent() + 50, motion_tick, NULL);
+    }
 }
 
 void AppAccessoryServerStart(void) {
@@ -1663,6 +1831,15 @@ void AppRelease(void) {
     if (cam.sweep_timer) {
         HAPPlatformTimerDeregister(cam.sweep_timer);
         cam.sweep_timer = 0;
+    }
+    if (cam.motion_timer) {
+        HAPPlatformTimerDeregister(cam.motion_timer);
+        cam.motion_timer = 0;
+    }
+    rtsp_client_shutdown();
+    if (cam.opus_enc) {
+        opus_encoder_destroy(cam.opus_enc);
+        cam.opus_enc = NULL;
     }
     for (int i = 0; i < 2; ++i) {
         if (cam.pool.slots[i].owner)

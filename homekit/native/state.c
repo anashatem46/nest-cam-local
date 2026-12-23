@@ -23,6 +23,8 @@
 struct in_addr bind_ip;
 uint16_t native_port = NATIVE_HAP_PORT;
 char native_serial[13];
+const char *native_rtsp_conf;
+const char *native_motion_file;
 static int dir;
 static bool initialize, enroll;
 static volatile sig_atomic_t stopping;
@@ -173,12 +175,24 @@ HAPError HAPPlatformKeyValueStorePurgeDomain(HAPPlatformKeyValueStoreRef s, uint
 static void stop(int sig) { stopping = 1; }
 
 void native_open(int argc, char **argv) {
-    require(argc == 3 || (argc == 4 && !strcmp(argv[3], "--enroll")),
-            "usage: nest-hap NEW_DIRECTORY --init | DIRECTORY PRIVATE_IPV4 [--enroll]");
+    require(argc >= 3,
+            "usage: nest-hap NEW_DIRECTORY --init | DIRECTORY PRIVATE_IPV4 [--enroll] [--rtsp FILE] [--motion-file FILE]");
     umask(077);
     require(!setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0}), "core limit");
     initialize = argc == 3 && !strcmp(argv[2], "--init");
-    enroll = argc == 4;
+    if (!initialize) {
+        for (int i = 3; i < argc; ++i) {
+            if (!strcmp(argv[i], "--enroll")) {
+                enroll = true;
+            } else if (!strcmp(argv[i], "--rtsp") && i + 1 < argc) {
+                native_rtsp_conf = argv[++i];
+            } else if (!strcmp(argv[i], "--motion-file") && i + 1 < argc) {
+                native_motion_file = argv[++i];
+            } else {
+                require(false, "unknown or incomplete option");
+            }
+        }
+    }
     if (initialize)
         require(!mkdir(argv[1], 0700), "need a new directory");
     dir = open(argv[1], O_DIRECTORY | O_NOFOLLOW | O_RDONLY);

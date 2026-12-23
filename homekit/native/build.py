@@ -39,6 +39,9 @@ tls = dependency('tls', 'Mbed-TLS/mbedtls/tar.gz/refs/tags/v2.28.10',
 srtp = dependency('srtp', 'cisco/libsrtp/tar.gz/refs/tags/v2.6.0',
                   'bf641aa654861be10570bfc137d1441283822418e9757dc71ebb69a6cf84ea6b',
                   'libsrtp-2.6.0')
+opus = dependency('opus', 'xiph/opus/tar.gz/refs/tags/v1.5.2',
+                  '9480e329e989f70d69886ded470c7f8cfe6c0667cc4196d4837ac9e668fb7404',
+                  'opus-1.5.2')
 pal = adk / 'PAL/POSIX'
 app = adk / 'Applications/Lightbulb'
 
@@ -246,7 +249,8 @@ base_flags = ['-Oz', '-ffunction-sections', '-fdata-sections', '-DIP=1',
 base_includes = ['-I' + str(d) for d in [
     out, root, src, media, app, pal, adk / 'HAP', adk / 'PAL',
     adk / 'External/JSON', adk / 'External/HTTP', adk / 'External/Base64',
-    tls / 'include', srtp / 'include', srtp / 'crypto/include']]
+    tls / 'include', srtp / 'include', srtp / 'crypto/include',
+    opus / 'include', opus / 'celt', opus / 'silk', opus / 'silk/fixed', opus / 'src']]
 
 
 def compile_unit(spec):
@@ -295,14 +299,35 @@ if not only_cam:
     ]
     build_target('nest-hap', light_specs)
 
-# 2. Camera target (nest-hap-cam) — Milestone 3 native camera with /resource + libsrtp + relay.c + session.c
+def parse_mk_list(mk_path, var_name):
+    lines = mk_path.read_text().splitlines()
+    items, active = [], False
+    for line in lines:
+        s = line.strip()
+        if not active:
+            if s.startswith(var_name + ' ='):
+                active = True
+                rest = s.split('=', 1)[1].strip()
+                if rest and rest != '\\':
+                    items.extend(rest.rstrip('\\').split())
+                if not s.endswith('\\'):
+                    break
+        else:
+            if s:
+                items.extend(s.rstrip('\\').split())
+            if not s.endswith('\\'):
+                break
+    return [x for x in items if x.endswith('.c')]
+
+
+# 2. Camera target (nest-hap-cam) — Milestone 3/5 native camera with /resource + libsrtp + libopus + RTSP + Motion
 if not only_light:
     generate_cam_fixtures()
     main_cam = adapt(app / 'Main.c', {
         '#include "App.h"': '#include "App.h"\n#include "native.h"',
         'kHAPNetworkPort_Any': '51930',
         'kHAPIPSessionStorage_DefaultNumElements': '8',
-        'kAttributeCount': '35',
+        'kAttributeCount': '37',
         '    InitializePlatform();': '''    native_open(argc, argv);
     InitializePlatform();
     native_setup(&platform.keyValueStore);''',
@@ -368,16 +393,30 @@ static void post_resource(HAPIPSessionDescriptor* session) {
         'crypto/replay/rdb.c',
         'crypto/replay/rdbx.c',
     ]
+    opus_files = (
+        ['src/opus.c', 'src/opus_encoder.c', 'src/opus_decoder.c', 'src/repacketizer.c', 'src/extensions.c']
+        + parse_mk_list(opus / 'silk_sources.mk', 'SILK_SOURCES')
+        + parse_mk_list(opus / 'silk_sources.mk', 'SILK_SOURCES_FIXED')
+        + parse_mk_list(opus / 'celt_sources.mk', 'CELT_SOURCES')
+    )
+    opus_flags = [
+        '-DOPUS_BUILD=1', '-DFIXED_POINT=1', '-DDISABLE_FLOAT_API=1',
+        '-DUSE_ALLOCA=1', '-DHAVE_LRINT=1', '-DHAVE_LRINTF=1',
+        '-Wno-sign-compare', '-Wno-unused-variable', '-Wno-unused-function',
+        '-Wno-tautological-constant-out-of-range-compare',
+    ]
     cam_specs = [(p, p.name + '.o', []) for p in common_units] + [
         (ip_srv_cam, 'HAPIPAccessoryServerCam.c.o', []),
         (main_cam, 'MainCam.c.o', []),
         (src / 'state.c', 'state_cam.c.o', ['-DNATIVE_HAP_PORT=51930']),
         (src / 'camera.c', 'camera.c.o', []),
+        (src / 'rtsp_client.c', 'rtsp_client.c.o', []),
         (media / 'relay.c', 'relay.c.o', []),
         (media / 'session.c', 'session.c.o', []),
         (aes_icm_mbedtls, 'srtp_aes_icm_mbedtls.c.o',
          ['-DHAVE_CONFIG_H', '-Wno-unused-function', '-I' + str(srtp / 'crypto/cipher')]),
         *[(srtp / f, 'srtp_' + Path(f).name + '.o', ['-DHAVE_CONFIG_H', '-Wno-unused-function'])
           for f in srtp_files],
+        *[(opus / f, 'opus_' + Path(f).name + '.o', opus_flags) for f in opus_files],
     ]
     build_target('nest-hap-cam', cam_specs)
