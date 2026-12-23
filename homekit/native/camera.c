@@ -371,8 +371,8 @@ static bool ensure_opus_encoder(uint32_t rate) {
     opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(2));
     opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
     opus_encoder_ctl(enc, OPUS_SET_VBR(1));
-    if (rate == 24000)
-        opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+    // Lock SILK wideband so 60ms RFC 6716 code-3 bundles always share an identical TOC config.
+    opus_encoder_ctl(enc, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
     if (cam.opus_enc)
         opus_encoder_destroy(cam.opus_enc);
     cam.opus_enc = enc;
@@ -481,10 +481,12 @@ static void send_audio_opus_frame(cam_transport_t *t, const uint8_t *frame, size
     if (t->audio_ptime == 60) {
         // Pack 3 x 20ms Opus frames into one RFC 6716 code-3 VBR packet (60ms = 960@16kHz / 1440@24kHz)
         size_t body = len - 1;
-        if (body >= 252 || t->audio_pack_len + body > sizeof t->audio_pack_buf) {
+        if (body >= 252 || t->audio_pack_len + body > sizeof t->audio_pack_buf ||
+            (t->audio_pack_cnt > 0 && (frame[0] & 0xfc) != (t->audio_pack_toc & 0xfc))) {
             t->audio_pack_cnt = 0;
             t->audio_pack_len = 0;
-            return;
+            if (body >= 252 || body > sizeof t->audio_pack_buf)
+                return;
         }
         t->audio_pack_toc = frame[0];
         if (t->audio_pack_cnt < 2)

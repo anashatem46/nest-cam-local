@@ -501,6 +501,8 @@ async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCod
     const ctrlAKeys = makeSrtpKeys(ctrlAKey, ctrlASalt);
 
     let vPkts = 0, aPkts = 0, lastATs = null;
+    const micPayloads = [];
+    const micTimesMs = [];
     const expectedTick = (sampleRateCode === 2 ? 480 : 320) * (ptime === 60 ? 3 : 1);
     vSock.on('message', (m) => { if (m[1] < 192 || m[1] > 223) { srtpUnprotect(accVKeys, m); vPkts++; } });
     aSock.on('message', (m) => {
@@ -508,6 +510,14 @@ async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCod
             const r = srtpUnprotect(accAKeys, m);
             if (lastATs !== null) assert.equal((r.ts - lastATs) >>> 0, expectedTick, `Expected audio RTP tick ${expectedTick}`);
             lastATs = r.ts;
+            if (ptime === 60) {
+                assert.equal(r.payload[0] & 0x03, 3, '60ms Opus packet must use RFC 6716 code 3');
+                assert.equal(r.payload[1], 0x83, '60ms Opus packet must be VBR 3-frame (0x83)');
+            } else {
+                assert.equal(r.payload[0] & 0x03, 0, '20ms Opus packet must be single-frame code 0');
+            }
+            micPayloads.push(Buffer.from(r.payload));
+            micTimesMs.push(Date.now());
             aPkts++;
         }
     });
@@ -520,7 +530,7 @@ async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCod
     await client.setCharacteristics({ [`1.${selIid}`]: startSel });
 
     return {
-        sid, vSock, aSock, accAudioPort, ctrlAKeys,
+        sid, vSock, aSock, accAudioPort, ctrlAKeys, micPayloads, micTimesMs,
         counts: () => ({ vPkts, aPkts }),
         stop: async () => {
             const endSel = tlvEncode([[0x01, tlvEncode([[0x01, sid], [0x02, u8(0)]])]]).toString('base64');
@@ -734,46 +744,115 @@ async function test() {
     assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after Round 1');
     console.log(`Speaker.Mute suppression/resume + simultaneous 2-way media verified (V:${c0.vPkts}, Mic:${c0.aPkts})`);
 
-    // 3. Round 2: AES-256-CM-HMAC-SHA1-80 with 24 kHz negotiated mic + 60ms RFC 6716 code-3 multi-frame Opus talkback
-    const before60 = mock.stats.speakerFrames.length;
-    const s2 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 1, 60, 2);
-    await delay(350);
-    let seq2 = 100, ts2 = 14400;
-    for (let i = 0; i < 6; i++) {
-        const f60 = packOpus60ms(opusFrames[3 * i], opusFrames[3 * i + 1], opusFrames[3 * i + 2]);
-        const pkt = srtpProtect(s2.ctrlAKeys, 110, seq2++, ts2, 0x99990003, f60);
-        ts2 = (ts2 + 1440) >>> 0;
-        s2.aSock.send(pkt, s2.accAudioPort, ip);
+    // 3. Round 2: End-to-end 24 kHz / 20 ms (AES-128) — verify real 24 kHz mic encoding (660 Hz, tick=480,
+    //    ~20 ms pacing) AND closed-loop 24 kHz Opus decode back to 8 kHz PCMU track3 (660 Hz fidelity!)
+    const s24_20 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20, 2);
+    await delay(900);
+    assert(s24_20.micPayloads.length >= 25, `Expected >=25 24kHz/20ms mic packets, got ${s24_20.micPayloads.length}`);
+    const dt24_20 = (s24_20.micTimesMs[s24_20.micTimesMs.length - 1] - s24_20.micTimesMs[0]) / (s24_20.micTimesMs.length - 1);
+    assert(dt24_20 >= 14 && dt24_20 <= 32, `Expected ~20ms packet pacing for 24kHz/20ms, got ${dt24_20.toFixed(1)}ms`);
+
+    const before24_20 = mock.stats.speakerFrames.length;
+    const loop24_20 = s24_20.micPayloads.slice(3, 28); // 25 steady-state 24 kHz 20ms Opus frames (660 Hz)
+    let seq24a = 200, ts24a = 4800;
+    for (const pay of loop24_20) {
+        const pkt = srtpProtect(s24_20.ctrlAKeys, 110, seq24a++, ts24a, 0xaaaa0001, pay);
+        ts24a = (ts24a + 480) >>> 0;
+        s24_20.aSock.send(pkt, s24_20.accAudioPort, ip);
+        await delay(10);
+    }
+    await delay(200);
+    const out24_20 = mock.stats.speakerFrames.slice(before24_20);
+    assert.equal(out24_20.length, loop24_20.length, `Expected ${loop24_20.length} PCMU frames from 24kHz/20ms loop, got ${out24_20.length}`);
+    const pcm24_20 = [];
+    for (const f of out24_20.slice(3)) {
+        for (let j = 0; j < f.pcmu.length; j++) pcm24_20.push(ulawToPcm16(f.pcmu[j]));
+    }
+    const rms24_20 = rms(pcm24_20);
+    const mag660_20 = goertzelMag(pcm24_20, 8000, 660);
+    const mag1200_20 = goertzelMag(pcm24_20, 8000, 1200);
+    assert(rms24_20 > 3000, `Expected strong 660 Hz RMS from 24kHz/20ms loopback (>3000), got ${rms24_20.toFixed(1)}`);
+    assert(mag660_20 > mag1200_20 * 10, `Expected dominant 660 Hz tone in 24kHz/20ms loopback (${mag660_20.toFixed(1)} vs ${mag1200_20.toFixed(1)})`);
+    await s24_20.stop();
+    await delay(300);
+    assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after 24kHz/20ms round');
+    console.log(`End-to-end 24kHz/20ms encode+decode passed (tick=480, pacing=${dt24_20.toFixed(1)}ms, RMS=${rms24_20.toFixed(0)}, 660Hz/1200Hz=${(mag660_20 / Math.max(1, mag1200_20)).toFixed(1)}x)`);
+
+    // 4. Round 3: End-to-end 24 kHz / 60 ms (AES-256) — verify code-3 60ms bundling (tick=1440, ~60ms pacing)
+    //    AND closed-loop 24 kHz 60ms multi-frame Opus decode back to 3x20ms PCMU (660 Hz fidelity!)
+    const s24_60 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 1, 60, 2);
+    await delay(1000);
+    assert(s24_60.micPayloads.length >= 10, `Expected >=10 24kHz/60ms mic packets, got ${s24_60.micPayloads.length}`);
+    const dt24_60 = (s24_60.micTimesMs[s24_60.micTimesMs.length - 1] - s24_60.micTimesMs[0]) / (s24_60.micTimesMs.length - 1);
+    assert(dt24_60 >= 45 && dt24_60 <= 85, `Expected ~60ms packet pacing for 24kHz/60ms, got ${dt24_60.toFixed(1)}ms`);
+
+    const before24_60 = mock.stats.speakerFrames.length;
+    const loop24_60 = s24_60.micPayloads.slice(2, 10); // 8 x 60ms = 24 x 20ms steady-state frames
+    let seq24b = 300, ts24b = 14400;
+    for (const pay of loop24_60) {
+        const pkt = srtpProtect(s24_60.ctrlAKeys, 110, seq24b++, ts24b, 0xbbbb0002, pay);
+        ts24b = (ts24b + 1440) >>> 0;
+        s24_60.aSock.send(pkt, s24_60.accAudioPort, ip);
         await delay(25);
     }
     await delay(200);
-    const frames60 = mock.stats.speakerFrames.slice(before60);
-    assert.equal(frames60.length, 18, `Expected 6 x 60ms = 18 x 20ms PCMU frames, got ${frames60.length}`);
-    assert.equal(frames60[0].marker, true, 'First 20ms frame from 60ms packet must have marker bit');
-    assert.equal(frames60[1].marker, false, 'Subsequent frames from 60ms packet must not set marker bit');
-    const samples60 = [];
-    for (const f of frames60.slice(3)) {
-        for (let j = 0; j < f.pcmu.length; j++) samples60.push(ulawToPcm16(f.pcmu[j]));
+    const out24_60 = mock.stats.speakerFrames.slice(before24_60);
+    assert.equal(out24_60.length, loop24_60.length * 3, `Expected ${loop24_60.length * 3} PCMU frames from 24kHz/60ms loop, got ${out24_60.length}`);
+    assert.equal(out24_60[0].marker, true, 'First 20ms frame from 24kHz/60ms packet must have marker bit');
+    assert.equal(out24_60[1].marker, false, 'Subsequent frames from 24kHz/60ms packet must not set marker bit');
+    const pcm24_60 = [];
+    for (const f of out24_60.slice(3)) {
+        for (let j = 0; j < f.pcmu.length; j++) pcm24_60.push(ulawToPcm16(f.pcmu[j]));
     }
-    assert(goertzelMag(samples60, 8000, 440) > goertzelMag(samples60, 8000, 1200) * 5,
-        'Expected clean 440 Hz tone from AES-256 60ms code-3 Opus talkback');
-    const c2 = s2.counts();
-    assert(c2.aPkts >= 5, `Expected >=5 24kHz 60ms mic SRTP packets (tick=1440), got ${c2.aPkts}`);
-    await s2.stop();
+    const rms24_60 = rms(pcm24_60);
+    const mag660_60 = goertzelMag(pcm24_60, 8000, 660);
+    const mag1200_60 = goertzelMag(pcm24_60, 8000, 1200);
+    assert(rms24_60 > 3000, `Expected strong 660 Hz RMS from 24kHz/60ms loopback (>3000), got ${rms24_60.toFixed(1)}`);
+    assert(mag660_60 > mag1200_60 * 10, `Expected dominant 660 Hz tone in 24kHz/60ms loopback (${mag660_60.toFixed(1)} vs ${mag1200_60.toFixed(1)})`);
+    await s24_60.stop();
     await delay(300);
-    assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after Round 2');
+    assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after 24kHz/60ms round');
+    console.log(`End-to-end 24kHz/60ms AES-256 encode+decode passed (tick=1440, pacing=${dt24_60.toFixed(1)}ms, ${out24_60.length} PCMU frames, RMS=${rms24_60.toFixed(0)}, 660Hz/1200Hz=${(mag660_60 / Math.max(1, mag1200_60)).toFixed(1)}x)`);
+
+    // 5. Round 4: Verify 16 kHz / 60 ms (AES-256) bundling (tick=960, ~60ms pacing) + 16kHz 60ms fixture decode
+    const s16_60 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 1, 60, 1);
+    await delay(800);
+    assert(s16_60.micPayloads.length >= 8, `Expected >=8 16kHz/60ms mic packets, got ${s16_60.micPayloads.length}`);
+    const dt16_60 = (s16_60.micTimesMs[s16_60.micTimesMs.length - 1] - s16_60.micTimesMs[0]) / (s16_60.micTimesMs.length - 1);
+    assert(dt16_60 >= 45 && dt16_60 <= 85, `Expected ~60ms packet pacing for 16kHz/60ms, got ${dt16_60.toFixed(1)}ms`);
+    const before16_60 = mock.stats.speakerFrames.length;
+    let seq16_60 = 400, ts16_60 = 9600;
+    for (let i = 0; i < 6; i++) {
+        const f60 = packOpus60ms(opusFrames[3 * i], opusFrames[3 * i + 1], opusFrames[3 * i + 2]);
+        const pkt = srtpProtect(s16_60.ctrlAKeys, 110, seq16_60++, ts16_60, 0x99990003, f60);
+        ts16_60 = (ts16_60 + 960) >>> 0;
+        s16_60.aSock.send(pkt, s16_60.accAudioPort, ip);
+        await delay(25);
+    }
+    await delay(200);
+    const out16_60 = mock.stats.speakerFrames.slice(before16_60);
+    assert.equal(out16_60.length, 18, `Expected 6 x 60ms = 18 x 20ms PCMU frames, got ${out16_60.length}`);
+    const pcm16_60 = [];
+    for (const f of out16_60.slice(3)) {
+        for (let j = 0; j < f.pcmu.length; j++) pcm16_60.push(ulawToPcm16(f.pcmu[j]));
+    }
+    assert(goertzelMag(pcm16_60, 8000, 440) > goertzelMag(pcm16_60, 8000, 1200) * 5,
+        'Expected clean 440 Hz tone from 16kHz/60ms code-3 Opus talkback');
+    await s16_60.stop();
+    await delay(300);
+    assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after 16kHz/60ms round');
     assert.equal(mock.stats.invalidSpeakerFrames, 0, 'Zero invalid interleaved frames expected');
-    assert.equal(mock.stats.teardowns, 2, 'Expected TEARDOWN on both sessions');
-    console.log(`AES-256 24kHz mic (A:${c2.aPkts}) + 60ms multi-frame Opus talkback passed (${frames60.length} PCMU frames, RMS=${rms(samples60).toFixed(0)})`);
+    assert.equal(mock.stats.teardowns, 4, 'Expected TEARDOWN on all 4 sessions');
+    console.log(`End-to-end 16kHz/60ms AES-256 encode+decode passed (tick=960, pacing=${dt16_60.toFixed(1)}ms, 18 PCMU frames, RMS=${rms(pcm16_60).toFixed(0)})`);
 
     await client.close();
     proc.kill('SIGTERM');
     assert.deepEqual(await exited, [0, null]);
     rtspServer.close();
-    console.log('ALL native HomeKit two-way audio (Speaker/SRTP/Opus->PCMU/RTSP track3) checks passed');
+    console.log('ALL native HomeKit two-way audio (Speaker/SRTP/Opus 16+24kHz 20+60ms/RTSP track3) checks passed');
 }
 
-const timeout = setTimeout(() => { console.error('Talkback test timeout'); process.exit(1); }, runner.length ? 180000 : 30000);
+const timeout = setTimeout(() => { console.error('Talkback test timeout'); process.exit(1); }, runner.length ? 180000 : 45000);
 process.on('exit', () => {
     if (proc && proc.exitCode === null) proc.kill('SIGTERM');
     if (rtspServer) rtspServer.close();
