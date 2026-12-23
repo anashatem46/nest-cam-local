@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef NATIVE_HAP_PORT
@@ -63,9 +65,53 @@ static void read_all(int fd, void *p, size_t n) {
 }
 
 #ifndef __APPLE__
-static int entropy(void *ctx, unsigned char *bytes, size_t n) {
-    read_all(open("/dev/random", O_RDONLY | O_NONBLOCK), bytes, n);
+int native_read_entropy_fd(int fd, unsigned char *bytes, size_t n, int timeout_ms) {
+    struct timespec start, now;
+    if (fd < 0 || clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+        return -1;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, bytes + got, n - got);
+        if (r > 0) {
+            got += (size_t)r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+                return -1;
+            int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+                                 (int64_t)(now.tv_nsec - start.tv_nsec) / 1000000;
+            int64_t rem = (int64_t)timeout_ms - elapsed_ms;
+            if (rem <= 0)
+                return -1;
+            struct pollfd pfd = {.fd = fd, .events = POLLIN};
+            int pr = poll(&pfd, 1, (int)rem);
+            if (pr < 0 && errno == EINTR)
+                continue;
+            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                return -1;
+            continue;
+        }
+        return -1;
+    }
     return 0;
+}
+
+static int entropy(void *ctx, unsigned char *bytes, size_t n) {
+    (void)ctx;
+    int fd = open("/dev/random", O_RDONLY | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    int rc = native_read_entropy_fd(fd, bytes, n, 10000);
+    if (close(fd) != 0)
+        return -1;
+    return rc;
 }
 #endif
 
@@ -260,13 +306,15 @@ static bool paired;
 bool native_enrolling(void) { return enroll && !stopping && HAPPlatformClockGetCurrent() < deadline; }
 static void tick(HAPPlatformTimerRef ref, void *ctx) {
     HAPAccessoryServerRef *server = ctx;
-#ifdef __APPLE__
     if (ref && getenv("NEST_MEASURE")) {
         struct rusage r;
         if (!getrusage(RUSAGE_SELF, &r))
+#ifdef __APPLE__
             fprintf(stderr, "Peak RSS bytes %ld\n", r.ru_maxrss);
-    }
+#else
+            fprintf(stderr, "Peak RSS bytes %ld\n", r.ru_maxrss * 1024L);
 #endif
+    }
     bool current = HAPAccessoryServerIsPaired(server);
     if (stopping || (!current && (paired || !enroll || HAPPlatformClockGetCurrent() >= deadline))) {
         HAPAccessoryServerStop(server);

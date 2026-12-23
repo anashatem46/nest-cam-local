@@ -420,3 +420,8 @@ static void post_resource(HAPIPSessionDescriptor* session) {
         *[(opus / f, 'opus_' + Path(f).name + '.o', opus_flags) for f in opus_files],
     ]
     build_target('nest-hap-cam', cam_specs)
+    if arm:
+        build_target('test-entropy', [
+            (src / 'test-entropy.c', 'test-entropy.c.o', []),
+            (src / 'state.c', 'state_cam.c.o', ['-DNATIVE_HAP_PORT=51930']),
+        ])

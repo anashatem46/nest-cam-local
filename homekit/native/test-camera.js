@@ -17,7 +17,10 @@ const { setTimeout: delay } = require('node:timers/promises');
 const root = path.resolve(__dirname, '../build/native');
 const { HttpClient } = require(root + '/controller/node_modules/hap-controller');
 const dns = require(root + '/controller/node_modules/dns-packet');
-const bin = root + '/intel/nest-hap-cam';
+const bin = process.env.NEST_BIN || (root + '/intel/nest-hap-cam');
+const runner = process.env.NEST_RUNNER ? process.env.NEST_RUNNER.split(' ').filter(Boolean) : [];
+const runCmd = runner[0] || bin;
+const runArgs = (args) => (runner.length ? [...runner.slice(1), bin, ...args] : args);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-cam-test-'));
 const home = path.join(dir, 'state');
 const ip = '127.0.0.1';
@@ -181,7 +184,7 @@ function srtcpProtectRR(keys, ssrc, index) {
 // ---- Process & Discovery Helpers ----
 
 async function start(...args) {
-    proc = spawn(bin, [home, ip, ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
+    proc = spawn(runCmd, runArgs([home, ip, ...args]), { stdio: ['ignore', 'ignore', 'pipe'] });
     exited = once(proc, 'exit');
     const line = await Promise.race([once(proc.stderr, 'data'), exited]);
     assert.match(String(line[0]), /Native HAP TCP 51930/);
@@ -479,7 +482,7 @@ async function runStreamSession(client, iids, suite, testSuspendResume, audioPti
 }
 
 async function test() {
-    const pin = execFileSync(bin, [home, '--init'], { encoding: 'utf8' }).trim();
+    const pin = execFileSync(runCmd, runArgs([home, '--init']), { encoding: 'utf8' }).trim();
     assert.match(pin, /^\d{3}-\d{2}-\d{3}$/);
 
     await start('--enroll');
@@ -555,8 +558,25 @@ async function test() {
 
     // Session 1: AES_CM_128_HMAC_SHA1_80 (20ms Opus) + Microphone.Mute + suspend/resume + SRTCP RR + clean END
     const micMuteIid = findIid(micSvcs[0], '11A');
-    const countSockets = () => execFileSync('lsof', ['-nP', '-a', '-p', String(proc.pid), '-iUDP'], { encoding: 'utf8' })
-        .trim().split('\n').length - 1;
+    const countSockets = () => {
+        if (process.platform === 'linux') {
+            const udpInodes = new Set(
+                fs.readFileSync(`/proc/${proc.pid}/net/udp`, 'utf8')
+                    .trim().split('\n').slice(1)
+                    .map((line) => line.trim().split(/\s+/)[9])
+            );
+            let n = 0;
+            for (const f of fs.readdirSync(`/proc/${proc.pid}/fd`)) {
+                try {
+                    const m = fs.readlinkSync(`/proc/${proc.pid}/fd/${f}`).match(/^socket:\[(\d+)\]$/);
+                    if (m && udpInodes.has(m[1])) n++;
+                } catch {}
+            }
+            return n;
+        }
+        return execFileSync('lsof', ['-nP', '-a', '-p', String(proc.pid), '-iUDP'], { encoding: 'utf8' })
+            .trim().split('\n').length - 1;
+    };
     const udpBefore = countSockets();
     const s1 = await runStreamSession(client, slot0, 0, true, 20, micMuteIid);
     console.log(`SRTP AES-128 video+audio(20ms) + Mute passed (V:${s1.rtpCount}/${s1.rtcpCount}, A:${s1.audioRtpCount}/${s1.audioRtcpCount}, NALs [${s1.nalTypes}])`);
@@ -602,7 +622,7 @@ async function test() {
     console.log('Restart persistence, post-restart snapshot and pairing removal passed');
 }
 
-const timeout = setTimeout(() => { console.error('Camera test timeout'); process.exit(1); }, 35000);
+const timeout = setTimeout(() => { console.error('Camera test timeout'); process.exit(1); }, runner.length ? 180000 : 35000);
 process.on('exit', () => {
     if (proc && proc.exitCode === null) proc.kill('SIGTERM');
     fs.rmSync(dir, { recursive: true, force: true });

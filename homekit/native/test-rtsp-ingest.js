@@ -21,7 +21,10 @@ const { setTimeout: delay } = require('node:timers/promises');
 const root = path.resolve(__dirname, '../build/native');
 const { HttpClient } = require(root + '/controller/node_modules/hap-controller');
 const dns = require(root + '/controller/node_modules/dns-packet');
-const bin = root + '/intel/nest-hap-cam';
+const bin = process.env.NEST_BIN || (root + '/intel/nest-hap-cam');
+const runner = process.env.NEST_RUNNER ? process.env.NEST_RUNNER.split(' ').filter(Boolean) : [];
+const runCmd = runner[0] || bin;
+const runArgs = (args) => (runner.length ? [...runner.slice(1), bin, ...args] : args);
 const h264Fixture = fs.readFileSync(path.join(root, 'fixture_640x360.h264'));
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nest-rtsp-test-'));
@@ -341,17 +344,17 @@ async function test() {
     await new Promise((res) => rtspServer.listen(0, ip, res));
     const rtspPort = rtspServer.address().port;
 
-    const pin = execFileSync(bin, [home, '--init'], { encoding: 'utf8' }).trim();
+    const pin = execFileSync(runCmd, runArgs([home, '--init']), { encoding: 'utf8' }).trim();
 
     // Unsafe 0644 RTSP config must fail closed
     fs.writeFileSync(rtspConf, `host=127.0.0.1\nport=${rtspPort}\npath=/stream1\nuser=${user}\npass=${pass}\n`, { mode: 0o644 });
     fs.chmodSync(rtspConf, 0o644);
-    assert.throws(() => execFileSync(bin, [home, ip, '--enroll', '--rtsp', rtspConf], { stdio: 'ignore', timeout: 2000 }),
+    assert.throws(() => execFileSync(runCmd, runArgs([home, ip, '--enroll', '--rtsp', rtspConf]), { stdio: 'ignore', timeout: 5000 }),
         (err) => err.status === 1);
     fs.chmodSync(rtspConf, 0o600);
     fs.writeFileSync(motionFile, '0 1700000000\n');
 
-    proc = spawn(bin, [home, ip, '--enroll', '--rtsp', rtspConf, '--motion-file', motionFile], { stdio: ['ignore', 'ignore', 'pipe'] });
+    proc = spawn(runCmd, runArgs([home, ip, '--enroll', '--rtsp', rtspConf, '--motion-file', motionFile]), { stdio: ['ignore', 'ignore', 'pipe'] });
     exited = once(proc, 'exit');
     const first = await Promise.race([once(proc.stderr, 'data'), exited]);
     assert.match(String(first[0]), /Native HAP TCP 51930/);
@@ -468,7 +471,7 @@ async function test() {
     console.log('Authenticated RTSP ingest, live fixed-point PCMU->Opus encoding, TEARDOWN cleanup, and MotionSensor passed');
 }
 
-const timeout = setTimeout(() => { console.error('RTSP ingest test timeout'); process.exit(1); }, 30000);
+const timeout = setTimeout(() => { console.error('RTSP ingest test timeout'); process.exit(1); }, runner.length ? 180000 : 30000);
 process.on('exit', () => {
     if (proc && proc.exitCode === null) proc.kill('SIGTERM');
     if (rtspServer) rtspServer.close();

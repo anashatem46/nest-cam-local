@@ -22,6 +22,7 @@ python3.11 -m venv build/native/py
 build/native/py/bin/pip install ziglang==0.13.0
 build/native/py/bin/python native/build.py arm
 python3.11 native/audit-arm.py
+native/test-qemu-arm.sh
 node native/test-lan-mdns.js "$(ipconfig getifaddr en0)"
 node native/test-lan-mdns.js "$(ipconfig getifaddr en0)" cam
 ```
@@ -41,7 +42,7 @@ state="$HOME/.nest-native-cam"
 
 Browse with `dns-sd -B _hap._tcp local.`. Add **Nest Native Cam** in Apple Home with the printed 8-digit code within five minutes. Verify the JPEG preview snapshot, open live view to confirm moving H.264 video, close and reopen live view to verify repeated sessions, restart without `--enroll` to confirm paired reconnect, and remove only the test camera when finished.
 
-The store is a private, versioned binary snapshot with SHA-256 corruption detection, a directory lock and synced atomic replacement. It contains secrets. No encryption at rest or rollback protection is provided. The Linux build seeds Mbed TLS CTR_DRBG from nonblocking `/dev/random` and exits on insufficient input. Check entropy, kernel compatibility, syscall and threading behavior before a trial.
+The store is a private, versioned binary snapshot with SHA-256 corruption detection, a directory lock and synced atomic replacement. It contains secrets. No encryption at rest or rollback protection is provided. The Linux build seeds Mbed TLS CTR_DRBG from `/dev/random` (verifying `S_ISCHR` and polling `O_NONBLOCK` up to 10 s before failing closed — never falling back to weak PRNGs). Check entropy, kernel compatibility, syscall and threading behavior before a trial.
 
 ## Integration and rollback (A0005 embedded readiness)
 
@@ -49,7 +50,7 @@ The store is a private, versioned binary snapshot with SHA-256 corruption detect
 
 ### Pre-trial qualification gates
 1. **Emulation & kernel check:** Run the static ARMv6 binary under ARM1176 QEMU when available, then qualify Linux 2.6.38.8 on an authorized target unit (read-only checks: `uname -a`, `/proc/meminfo`, `df -k /mnt/dropcam /tmp`, `/proc/sys/kernel/random/entropy_avail`, `/proc/net/igmp`, UDP 5353 availability).
-2. **Entropy check:** `state.c` seeds Mbed TLS CTR_DRBG from `open("/dev/random", O_RDONLY | O_NONBLOCK)` and exits on insufficient entropy (`short read`). Confirm `entropy_avail >= 384` bits on the target kernel before pairing, or adapt seeding only after reviewing kernel RNG behavior.
+2. **Entropy check:** `state.c` seeds Mbed TLS CTR_DRBG exclusively from `/dev/random` (`S_ISCHR`, `O_NONBLOCK` with a bounded 10 s `poll()` wait before failing closed). Confirm `entropy_avail >= 384` bits on the target Linux 2.6.38.8 kernel before pairing.
 3. **Resource budget:** `nest-hap-cam` (with ADK, Mbed TLS, libsrtp, fixed-point libopus, RTSP Digest client, and MotionSensor) is `624,876` B on disk (~14% of historical 4.3 MiB free flash) and `1.44` MiB `PT_LOAD` MemSiz (~1.1% of 132 MiB RAM; Intel live iPhone streaming RSS was `1.26` MiB, loopback RTSP + fixed-point Opus Peak RSS `2.93` MiB). Stage in `/tmp` tmpfs first (0 flash writes) before any persistent flash installation.
 
 ### Reversible temporary trial & rollback
@@ -61,6 +62,7 @@ The store is a private, versioned binary snapshot with SHA-256 corruption detect
 
 - **Intel `nest-hap` (light):** 302,224 bytes, `libSystem` only. Loopback Peak RSS 2.40–2.49 MiB. Passed full controller suite, LAN mDNS, and full physical iPhone Apple Home acceptance (pairing, encrypted toggle, stop "No Response", restart reconnect without `--enroll`, clean `exit 0` on pairing removal; macOS firewall was off during iPhone run).
 - **Intel `nest-hap-cam` (camera):** 616,528 bytes, `libSystem` only. Synthetic loopback Peak RSS 2,859,008 bytes (2.73 MiB); authenticated RTSP + live fixed-point Opus loopback Peak RSS 3,076,096 bytes (2.93 MiB). Passed `test-camera.js` (synthetic video + 20 ms/60 ms Opus audio, AES-128 & AES-256 SRTP/SRTCP, `POST /resource` JPEG, `SetupEndpoints` write-response, `Mute`, abrupt disconnect 0 UDP leaks, restart, revocation), `test-rtsp-ingest.js` (0600 config enforcement, 0 idle RTSP connections, RFC 2617 Digest auth, zero-transcode H.264 passthrough via `relay.c`, live 8 kHz PCMU → 16 kHz fixed-point Opus encoding, sendonly `track3` ignored, `TEARDOWN` + socket close across repeated sessions, `MotionSensor` transitions via `motion_parse()`), and LAN mDNS (`ci=17`, port 51930). **Physical iPhone live acceptance passed** for synthetic mode (pairing, restart persistence without `--enroll`, moving 30 fps H.264 video, audible 16 kHz Opus audio, clean post-view SRTP socket teardown).
-- **ARMv6 `nest-hap`:** 313,940 bytes, SHA-256 `980e81df8e2de4a3f4584b6e7c704df1cbf69148dea20dadf36a06c6dc91d06d`, `PT_LOAD` MemSiz 900.3 KiB.
-- **ARMv6 `nest-hap-cam`:** 624,876 bytes (`610.2` KiB), ELF32 ARMv6 EABI5 soft-float (`0x5000200`), static, non-executable stack, SHA-256 `cdf217b0b5e80598347832266bbcb2b22332ad50b6c86aabd52f9e826df899c4`. Sections: `.text` 493,320 B, `.rodata` 117,952 B, `.data` 1,000 B, `.bss` 881,036 B (`PT_LOAD` MemSiz 1,508,720 B / 1,473.4 KiB). Static audit (`audit-arm.py`) verified 0 forbidden ARMv7/VFP/unknown instructions across 123,350 disassembled lines, 0 `pthread`/`clone` symbols across 259 ARM object files, and only fallback-verified or ARM-private syscalls above Linux 2.6.38 (`397`, `403`, `983045`).
-- **Pending:** ARM1176 QEMU execution (no local `qemu-arm`, Docker daemon stopped), Linux 2.6.38.8 `/dev/random` nonblocking entropy qualification, firewall-enabled LAN acceptance, live HTTP Digest snapshot fetch (`--snapshot-file` / `/snapshot`), and owner-authorized real camera RTSP/hardware trial.
+- **ARMv6 `nest-hap`:** 314,940 bytes, SHA-256 `ef9338e6381fafa2bd8f735962e5ce5aecb73aa82da9a4dd58d0175cc7da85b7`, `PT_LOAD` MemSiz 900.3 KiB. Passed `audit-arm.py` and full `test.js` under `qemu-arm -cpu arm1176`.
+- **ARMv6 `nest-hap-cam`:** 625,772 bytes (`611.1` KiB), ELF32 ARMv6 EABI5 soft-float (`0x5000200`), static, non-executable stack, SHA-256 `60dd29a8771729a59caf9f888db9ea302b21543165801f653e43bc7dd81a0a95`. Sections: `.text` 494,184 B, `.rodata` 117,984 B, `.data` 1,000 B, `.bss` 881,036 B (`PT_LOAD` MemSiz 1,508,720 B / 1,473.4 KiB). Static audit (`audit-arm.py`) verified 0 forbidden ARMv7/VFP/unknown instructions across 123,566 disassembled lines, 0 `pthread`/`clone` symbols across 259 ARM object files, and only fallback-verified or ARM-private syscalls above Linux 2.6.38 (`397`, `403`, `983045`).
+- **ARM1176 QEMU runtime validation (`test-qemu-arm.sh`):** Passed `test-entropy` (`EAGAIN`+`poll()` trickle recovery, fail-closed timeout/EOF, `/dev/random` `S_ISCHR`), `test.js`, `test-camera.js` (0 UDP socket leaks), and `test-rtsp-ingest.js` (authenticated RFC 2617 Digest RTSP ingest, zero-transcode H.264 passthrough, live fixed-point ARMv6 `libopus` PCMU→Opus encoding, `TEARDOWN` cleanup, `MotionSensor`) inside an isolated `--network none` container.
+- **Pending:** Live non-blocking HTTP Digest JPEG snapshot support (>32 KiB safe, fail-closed in production mode), firewall-enabled LAN acceptance, and owner-authorized real camera RTSP/hardware trial.

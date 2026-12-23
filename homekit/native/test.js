@@ -8,14 +8,17 @@ const {setTimeout: delay} = require('node:timers/promises');
 const root = path.resolve(__dirname, '../build/native');
 const {HttpClient} = require(root + '/controller/node_modules/hap-controller');
 const dns = require(root + '/controller/node_modules/dns-packet');
-const bin = root + '/intel/nest-hap';
+const bin = process.env.NEST_BIN || (root + '/intel/nest-hap');
+const runner = process.env.NEST_RUNNER ? process.env.NEST_RUNNER.split(' ').filter(Boolean) : [];
+const runCmd = runner[0] || bin;
+const runArgs = args => (runner.length ? [...runner.slice(1), bin, ...args] : args);
 const dir = fs.mkdtempSync(require('node:os').tmpdir() + '/nest-test-');
 const home = dir + '/state';
 const ip = '127.0.0.1';
 let proc, exited;
 
 async function start(...args) {
-    proc = spawn(bin, [home, ip, ...args], {stdio: ['ignore','ignore','pipe']});
+    proc = spawn(runCmd, runArgs([home, ip, ...args]), {stdio: ['ignore','ignore','pipe']});
     exited = once(proc, 'exit');
     const line = await Promise.race([once(proc.stderr, 'data'), exited]);
     assert.match(String(line[0]), /Native HAP TCP/);
@@ -46,10 +49,10 @@ async function discover(sf) {
 }
 
 async function test() {
-    const pin = execFileSync(bin, [home, '--init'], {encoding:'utf8'}).trim();
+    const pin = execFileSync(runCmd, runArgs([home, '--init']), {encoding:'utf8'}).trim();
     assert.match(pin, /^\d{3}-\d{2}-\d{3}$/);
     const denied = args => assert.throws(
-        () => execFileSync(bin, args, {stdio:'ignore',timeout:2000}), err => err.status === 1);
+        () => execFileSync(runCmd, runArgs(args), {stdio:'ignore',timeout:5000}), err => err.status === 1);
     denied([home, '--init']);
     denied([home, ip]);
     denied([home, '0.0.0.0', '--enroll']);
@@ -98,11 +101,11 @@ async function test() {
     const bytes = fs.readFileSync(file);
     bytes[50] ^= 1;
     fs.writeFileSync(file, bytes);
-    assert.throws(() => execFileSync(bin, [home,ip,'--enroll'], {stdio:'ignore',timeout:2000}),
+    assert.throws(() => execFileSync(runCmd, runArgs([home,ip,'--enroll']), {stdio:'ignore',timeout:5000}),
                   err => err.status === 1);
     console.log('Revocation and corrupt state rejection passed');
 }
-const timeout = setTimeout(() => { console.error('Test timeout'); process.exit(1); }, 30000);
+const timeout = setTimeout(() => { console.error('Test timeout'); process.exit(1); }, runner.length ? 120000 : 30000);
 process.on('exit', () => {
     if (proc && proc.exitCode === null) proc.kill('SIGTERM');
     fs.rmSync(dir, {recursive:true,force:true});
