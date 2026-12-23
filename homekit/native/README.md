@@ -14,6 +14,8 @@ NEST_MEASURE=1 node native/test.js
 python3.11 -m venv build/native/py
 build/native/py/bin/pip install ziglang==0.13.0
 build/native/py/bin/python native/build.py arm
+python3.11 native/audit-arm.py
+node native/test-lan-mdns.js "$(ipconfig getifaddr en0)"
 ```
 
 The controller runs only in tests. Loopback uses TCP 51928 and a unicast DNS fixture on UDP 51929. LAN mode listens on the selected private IPv4 address for TCP and joins IPv4 mDNS on UDP 5353. The responder publishes PTR, SRV, TXT and A records. It lacks full conflict probing and known-answer suppression. Verify multicast separately.
@@ -39,6 +41,6 @@ First run the ARM artifact in isolation under ARM1176 emulation, then qualify th
 
 ## Checkpoint measurements
 
-Intel executable 302,064 bytes, libSystem only. Peak process RSS 2,609,152 bytes in the loopback test. Passed DNS record decoding, plaintext rejection, wrong PIN rejection, setup, encrypted read/write, paired restart, closed enrollment, revocation and corrupt store rejection.
+Intel executable 302,064 bytes, libSystem only. Peak process RSS 2,514,944–2,609,152 bytes in the loopback test. Passed DNS record decoding, plaintext rejection, wrong PIN rejection, setup, encrypted read/write, paired restart, closed enrollment, revocation and corrupt store rejection. LAN multicast mDNS test (`test-lan-mdns.js`) passed PTR/SRV/TXT/A, `dns-sd -B`/`-L` discovery and resolution, and `TTL=0` goodbye on SIGTERM.
 
-ARM executable 313,644 bytes, ELF32 ARM v6 EABI5 soft-float flags 0x5000200, static with no interpreter or dynamic dependencies, non-executable stack. BSS 609,144 bytes. SHA-256 3119b3d8f41927bea6d1588f9f785722479d0861b45eab3ab5d16bd256d210b8. Zig emitted a musl startup prototype warning. ARM execution, device RSS, LAN multicast and iPhone acceptance remain unverified.
+ARM executable 313,644 bytes, ELF32 ARM v6 EABI5 soft-float flags 0x5000200, static with no interpreter or dynamic dependencies, non-executable stack. Sections: `.text` 265,840 B, `.rodata` 39,252 B, `.data` 920 B, `.bss` 605,552 B (`PT_LOAD` MemSiz 921,860 B / 900.3 KiB). SHA-256 `3119b3d8f41927bea6d1588f9f785722479d0861b45eab3ab5d16bd256d210b8`. Static audit (`audit-arm.py`) verified 0 forbidden ARMv7/VFP/unknown instructions across 66,480 disassembled lines, 0 `pthread`/`clone` references across 112 object files, ARMv6 CP15 barriers (`mcr p15`), and only fallback-verified or ARM-private syscalls above Linux 2.6.38 (`statx` 397 -> `stat64`/`fstat64`, `clock_gettime64` 403 -> `clock_gettime`, `__ARM_NR_set_tls` 983045). Zig emitted a musl startup prototype warning. ARM1176 QEMU execution (no local `qemu-arm`, Docker daemon stopped), on-device `/dev/random` nonblocking entropy behavior on Linux 2.6.38.8, device RSS, and physical iPhone acceptance (note: macOS Application Firewall blocks incoming LAN TCP 51928 unless `nest-hap` is allowed) remain pending.
