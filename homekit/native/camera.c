@@ -172,16 +172,33 @@ typedef struct {
     int video_fd;
     int audio_fd;
     HAPPlatformFileHandleRef video_handle;
+    HAPPlatformFileHandleRef audio_handle;
     struct sockaddr_in remote_video;
     struct sockaddr_in remote_audio;
     srtp_t tx_ctx;
     srtp_t rx_ctx;
+    srtp_t audio_tx_ctx;
+    srtp_t audio_rx_ctx;
     uint32_t local_video_ssrc;
+    uint32_t local_audio_ssrc;
+    uint8_t audio_pt;
+    uint8_t audio_ptime; // 20 or 60 ms
+    uint16_t audio_seq;
+    uint32_t audio_ts;
     uint32_t pkt_count;
     uint32_t octet_count;
     uint32_t last_rtp_ts;
+    uint32_t audio_pkt_count;
+    uint32_t audio_octet_count;
     HAPTime next_rtcp_ms;
     uint32_t rtcp_interval_ms;
+    HAPTime next_audio_rtcp_ms;
+    uint32_t audio_rtcp_interval_ms;
+    uint8_t audio_pack_cnt;
+    uint8_t audio_pack_toc;
+    uint8_t audio_pack_sizes[2];
+    uint8_t audio_pack_buf[600];
+    size_t audio_pack_len;
     bool suspended;
 } cam_transport_t;
 
@@ -196,12 +213,14 @@ static struct {
     uint8_t selected_raw[2][256];
     size_t selected_len[2];
     HAPPlatformTimerRef frame_timer;
+    HAPPlatformTimerRef audio_timer;
     HAPPlatformTimerRef sweep_timer;
     relay_source video_src;
     uint32_t src_ts;
     uint16_t src_seq;
     size_t au_idx;
     size_t nal_cursor;
+    size_t opus_cursor;
     bool srtp_ready;
     bool stopping;
 } cam;
@@ -290,6 +309,10 @@ static void release_transport(void *arg) {
         HAPPlatformFileHandleDeregister(t->video_handle);
         t->video_handle = 0;
     }
+    if (t->audio_handle) {
+        HAPPlatformFileHandleDeregister(t->audio_handle);
+        t->audio_handle = 0;
+    }
     if (t->video_fd >= 0) {
         close(t->video_fd);
         t->video_fd = -1;
@@ -306,6 +329,14 @@ static void release_transport(void *arg) {
         srtp_dealloc(t->rx_ctx);
         t->rx_ctx = NULL;
     }
+    if (t->audio_tx_ctx) {
+        srtp_dealloc(t->audio_tx_ctx);
+        t->audio_tx_ctx = NULL;
+    }
+    if (t->audio_rx_ctx) {
+        srtp_dealloc(t->audio_rx_ctx);
+        t->audio_rx_ctx = NULL;
+    }
     HAPRawBufferZero(t, sizeof *t);
     t->video_fd = -1;
     t->audio_fd = -1;
@@ -316,8 +347,9 @@ static void release_transport(void *arg) {
     }
 }
 
-static void send_rtcp_sr(cam_transport_t *t, HAPTime now_ms) {
-    if (!t->in_use || !t->tx_ctx || t->video_fd < 0)
+static void send_rtcp_sr_common(int fd, srtp_t tx_ctx, const struct sockaddr_in *dst,
+                                uint32_t ssrc, uint32_t rtp_ts, uint32_t pkt_cnt, uint32_t oct_cnt) {
+    if (fd < 0 || !tx_ctx)
         return;
     uint8_t buf[28 + AUTH_SPACE];
     memset(buf, 0, sizeof buf);
@@ -325,23 +357,116 @@ static void send_rtcp_sr(cam_transport_t *t, HAPTime now_ms) {
     buf[1] = 200;  // PT=SR
     buf[2] = 0x00;
     buf[3] = 0x06; // length = 6 words (28 bytes)
-    write_be32(buf + 4, t->local_video_ssrc);
-    // NTP timestamp (seconds since 1900 + fractional)
+    write_be32(buf + 4, ssrc);
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     uint32_t ntp_sec = (uint32_t)((uint64_t)ts.tv_sec + 2208988800ULL);
     uint32_t ntp_frac = (uint32_t)(((uint64_t)ts.tv_nsec << 32) / 1000000000ULL);
     write_be32(buf + 8, ntp_sec);
     write_be32(buf + 12, ntp_frac);
-    write_be32(buf + 16, t->last_rtp_ts);
-    write_be32(buf + 20, t->pkt_count);
-    write_be32(buf + 24, t->octet_count);
+    write_be32(buf + 16, rtp_ts);
+    write_be32(buf + 20, pkt_cnt);
+    write_be32(buf + 24, oct_cnt);
     int len = 28;
-    if (srtp_protect_rtcp(t->tx_ctx, buf, &len) == srtp_err_status_ok) {
-        (void)sendto(t->video_fd, buf, (size_t)len, MSG_DONTWAIT,
-                     (const struct sockaddr *)&t->remote_video, sizeof t->remote_video);
+    if (srtp_protect_rtcp(tx_ctx, buf, &len) == srtp_err_status_ok) {
+        (void)sendto(fd, buf, (size_t)len, MSG_DONTWAIT,
+                     (const struct sockaddr *)dst, sizeof *dst);
     }
+}
+
+static void send_rtcp_sr(cam_transport_t *t, HAPTime now_ms) {
+    if (!t->in_use)
+        return;
+    send_rtcp_sr_common(t->video_fd, t->tx_ctx, &t->remote_video,
+                        t->local_video_ssrc, t->last_rtp_ts, t->pkt_count, t->octet_count);
     t->next_rtcp_ms = now_ms + t->rtcp_interval_ms;
+}
+
+static void send_audio_rtcp_sr(cam_transport_t *t, HAPTime now_ms) {
+    if (!t->in_use)
+        return;
+    send_rtcp_sr_common(t->audio_fd, t->audio_tx_ctx, &t->remote_audio,
+                        t->local_audio_ssrc, t->audio_ts, t->audio_pkt_count, t->audio_octet_count);
+    t->next_audio_rtcp_ms = now_ms + t->audio_rtcp_interval_ms;
+}
+
+static void send_audio_opus_frame(cam_transport_t *t, const uint8_t *frame, size_t len, HAPTime now_ms) {
+    if (!t->in_use || !t->audio_tx_ctx || t->audio_fd < 0 || len < 2)
+        return;
+    uint8_t pkt[12 + 640 + AUTH_SPACE];
+    size_t pay_len = 0;
+
+    if (t->audio_ptime == 60) {
+        // Pack 3 x 20ms Opus frames into one RFC 6716 code-3 VBR packet (60ms = 960 ticks @ 16kHz)
+        size_t body = len - 1;
+        if (body >= 252 || t->audio_pack_len + body > sizeof t->audio_pack_buf) {
+            t->audio_pack_cnt = 0;
+            t->audio_pack_len = 0;
+            return;
+        }
+        t->audio_pack_toc = frame[0];
+        if (t->audio_pack_cnt < 2)
+            t->audio_pack_sizes[t->audio_pack_cnt] = (uint8_t)body;
+        memcpy(t->audio_pack_buf + t->audio_pack_len, frame + 1, body);
+        t->audio_pack_len += body;
+        if (++t->audio_pack_cnt < 3)
+            return;
+
+        pkt[12] = (uint8_t)((t->audio_pack_toc & 0xfc) | 0x03); // code 3
+        pkt[13] = 0x83;                                         // VBR, 3 frames
+        pkt[14] = t->audio_pack_sizes[0];
+        pkt[15] = t->audio_pack_sizes[1];
+        memcpy(pkt + 16, t->audio_pack_buf, t->audio_pack_len);
+        pay_len = 4 + t->audio_pack_len;
+        t->audio_pack_cnt = 0;
+        t->audio_pack_len = 0;
+        t->audio_ts += 960;
+    } else {
+        if (len > 640)
+            return;
+        memcpy(pkt + 12, frame, len);
+        pay_len = len;
+        t->audio_ts += 320; // 20ms @ 16 kHz (HAP RFC 3550 sample-rate timestamp)
+    }
+
+    pkt[0] = 0x80;
+    pkt[1] = (uint8_t)(t->audio_pt & 0x7f);
+    pkt[2] = (uint8_t)(t->audio_seq >> 8);
+    pkt[3] = (uint8_t)(t->audio_seq++);
+    write_be32(pkt + 4, t->audio_ts);
+    write_be32(pkt + 8, t->local_audio_ssrc);
+
+    if (now_ms >= t->next_audio_rtcp_ms)
+        send_audio_rtcp_sr(t, now_ms);
+
+    t->audio_pkt_count++;
+    t->audio_octet_count += (uint32_t)pay_len;
+    int srtp_len = (int)(12 + pay_len);
+    if (srtp_protect(t->audio_tx_ctx, pkt, &srtp_len) == srtp_err_status_ok) {
+        (void)sendto(t->audio_fd, pkt, (size_t)srtp_len, MSG_DONTWAIT,
+                     (const struct sockaddr *)&t->remote_audio, sizeof t->remote_audio);
+    }
+}
+
+static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEvent ev, void *ctx) {
+    (void)h;
+    if (!ev.isReadyForReading)
+        return;
+    cam_transport_t *t = (cam_transport_t *)ctx;
+    if (!t || !t->in_use || t->audio_fd < 0 || !t->audio_rx_ctx || !t->slot)
+        return;
+    uint8_t buf[1500];
+    for (;;) {
+        ssize_t n = recvfrom(t->audio_fd, buf, sizeof buf, MSG_DONTWAIT, NULL, NULL);
+        if (n <= 0)
+            break;
+        if (n >= 16 && (buf[0] & 0xc0) == 0x80 && buf[1] >= 192 && buf[1] <= 223) {
+            int len = (int)n;
+            if (srtp_unprotect_rtcp(t->audio_rx_ctx, buf, &len) == srtp_err_status_ok) {
+                (void)feedback(t->slot, t->slot->owner, HAPPlatformClockGetCurrent());
+            }
+        }
+    }
 }
 
 static bool srtp_video_out(void *arg, uint8_t *buf, size_t len) {
@@ -473,18 +598,60 @@ static void frame_tick(HAPPlatformTimerRef timer, void *ctx) {
     }
 }
 
+static void audio_tick(HAPPlatformTimerRef timer, void *ctx) {
+    (void)timer;
+    (void)ctx;
+    cam.audio_timer = 0;
+    if (cam.stopping || !any_active_stream())
+        return;
+
+    HAPTime now = HAPPlatformClockGetCurrent();
+    if (cam.opus_cursor >= CAM_OPUS_FRAME_COUNT)
+        cam.opus_cursor = 0;
+    const cam_opus_t *of = &cam_opus_frames[cam.opus_cursor++];
+    if (cam.opus_cursor >= CAM_OPUS_FRAME_COUNT)
+        cam.opus_cursor = 0;
+
+    if (!cam.mic_mute) {
+        for (int i = 0; i < 2; ++i) {
+            stream_slot *s = &cam.pool.slots[i];
+            if (!s->playing || !s->transport)
+                continue;
+            cam_transport_t *t = (cam_transport_t *)s->transport;
+            if (t->suspended)
+                continue;
+            send_audio_opus_frame(t, cam_opus_data + of->offset, of->length, now);
+        }
+    }
+
+    if (!cam.stopping && any_active_stream()) {
+        (void)HAPPlatformTimerRegister(&cam.audio_timer, now + 20, audio_tick, NULL);
+    }
+}
+
 static void update_frame_timer(void) {
     if (any_active_stream()) {
+        HAPTime now = HAPPlatformClockGetCurrent();
         if (!cam.frame_timer) {
             // Reset producer to AU 0 (SPS+PPS+IDR) when transitioning 0 -> 1 active stream.
             memset(&cam.video_src, 0, sizeof cam.video_src);
             cam.nal_cursor = 0;
             cam.src_seq = 1;
-            (void)HAPPlatformTimerRegister(&cam.frame_timer, HAPPlatformClockGetCurrent() + 5, frame_tick, NULL);
+            (void)HAPPlatformTimerRegister(&cam.frame_timer, now + 5, frame_tick, NULL);
         }
-    } else if (cam.frame_timer) {
-        HAPPlatformTimerDeregister(cam.frame_timer);
-        cam.frame_timer = 0;
+        if (!cam.audio_timer) {
+            cam.opus_cursor = 0;
+            (void)HAPPlatformTimerRegister(&cam.audio_timer, now + 10, audio_tick, NULL);
+        }
+    } else {
+        if (cam.frame_timer) {
+            HAPPlatformTimerDeregister(cam.frame_timer);
+            cam.frame_timer = 0;
+        }
+        if (cam.audio_timer) {
+            HAPPlatformTimerDeregister(cam.audio_timer);
+            cam.audio_timer = 0;
+        }
     }
 }
 
@@ -680,9 +847,7 @@ static HAPError handle_supported_audio_read(HAPAccessoryServerRef *server,
     HAPTLVWriterCreate(&pw, params_buf, sizeof params_buf);
     HAPError err = append_u8(&pw, 0x01, 0x01); // 1 channel
     if (!err) err = append_u8(&pw, 0x02, 0x00); // Variable bitrate
-    if (!err) err = append_u8(&pw, 0x03, 0x01); // 16 kHz
-    if (!err) err = append_sep(&pw);
-    if (!err) err = append_u8(&pw, 0x03, 0x02); // 24 kHz
+    if (!err) err = append_u8(&pw, 0x03, 0x01); // 16 kHz (matches HAP/Opus 320/960 RTP tick pacing)
     if (err) return err;
     void *pbytes = NULL;
     size_t plen = 0;
@@ -984,6 +1149,53 @@ static void parse_selected_video_rtp(const uint8_t *bytes, size_t len,
     }
 }
 
+static void parse_selected_audio_rtp(const uint8_t *bytes, size_t len,
+                                     uint8_t *pt, uint8_t *ptime, uint32_t *rtcp_ms) {
+    HAPTLVReaderRef r;
+    HAPTLVReaderCreate(&r, (void *)bytes, len);
+    for (;;) {
+        bool found = false;
+        HAPTLV tlv;
+        if (HAPTLVReaderGetNext(&r, &found, &tlv) != kHAPError_None || !found)
+            break;
+        if (tlv.type == 0x02) { // Audio Codec Parameters
+            HAPTLVReaderRef cr;
+            HAPTLVReaderCreate(&cr, (void *)tlv.value.bytes, tlv.value.numBytes);
+            for (;;) {
+                bool cf = false;
+                HAPTLV ct;
+                if (HAPTLVReaderGetNext(&cr, &cf, &ct) != kHAPError_None || !cf)
+                    break;
+                if (ct.type == 0x04 && ct.value.numBytes == 1) {
+                    uint8_t v = ((const uint8_t *)ct.value.bytes)[0];
+                    if (v == 20 || v == 60)
+                        *ptime = v;
+                }
+            }
+        } else if (tlv.type == 0x03) { // Audio RTP Parameters
+            HAPTLVReaderRef rr;
+            HAPTLVReaderCreate(&rr, (void *)tlv.value.bytes, tlv.value.numBytes);
+            for (;;) {
+                bool rf = false;
+                HAPTLV rt;
+                if (HAPTLVReaderGetNext(&rr, &rf, &rt) != kHAPError_None || !rf)
+                    break;
+                const uint8_t *v = (const uint8_t *)rt.value.bytes;
+                if (rt.type == 0x01 && rt.value.numBytes == 1) {
+                    if (v[0] >= 96 && v[0] <= 127)
+                        *pt = v[0];
+                } else if (rt.type == 0x04 && rt.value.numBytes == 4) {
+                    uint32_t bits = read_le32(v);
+                    float sec = 5.0f;
+                    memcpy(&sec, &bits, sizeof sec);
+                    if (sec >= 0.5f && sec <= 10.0f)
+                        *rtcp_ms = (uint32_t)(sec * 1000.0f);
+                }
+            }
+        }
+    }
+}
+
 static HAPError handle_selected_rtp_read(HAPAccessoryServerRef *server,
                                          const HAPTLV8CharacteristicReadRequest *req,
                                          HAPTLVWriterRef *w, void *ctx) {
@@ -1024,6 +1236,9 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
     uint8_t video_pt = 99;
     uint16_t video_mtu = 1378;
     uint32_t rtcp_ms = 500;
+    uint8_t audio_pt = 110;
+    uint8_t audio_ptime = 20;
+    uint32_t audio_rtcp_ms = 5000;
 
     // Save raw TLVs for subsequent reads if needed
     HAPTLVWriterRef save_w;
@@ -1059,6 +1274,9 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
         } else if (tlv.type == 0x02) { // Selected Video Parameters
             parse_selected_video_rtp((const uint8_t *)tlv.value.bytes, tlv.value.numBytes,
                                      &video_pt, &video_mtu, &rtcp_ms);
+        } else if (tlv.type == 0x03) { // Selected Audio Parameters
+            parse_selected_audio_rtp((const uint8_t *)tlv.value.bytes, tlv.value.numBytes,
+                                     &audio_pt, &audio_ptime, &audio_rtcp_ms);
         }
     }
 
@@ -1106,15 +1324,23 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
         t->remote_video = p->remote_video;
         t->remote_audio = p->remote_audio;
         t->local_video_ssrc = p->acc_video_ssrc;
+        t->local_audio_ssrc = p->acc_audio_ssrc;
+        t->audio_pt = audio_pt;
+        t->audio_ptime = audio_ptime;
+        t->audio_seq = 1;
         t->rtcp_interval_ms = rtcp_ms;
         t->next_rtcp_ms = HAPPlatformClockGetCurrent();
+        t->audio_rtcp_interval_ms = audio_rtcp_ms;
+        t->next_audio_rtcp_ms = HAPPlatformClockGetCurrent();
 
         // Transfer fd ownership out of pending before any failure path
         p->video_fd = -1;
         p->audio_fd = -1;
 
         if (!init_srtp_ctx(&t->tx_ctx, ssrc_any_outbound, &p->acc_video) ||
-            !init_srtp_ctx(&t->rx_ctx, ssrc_any_inbound, &p->ctrl_video)) {
+            !init_srtp_ctx(&t->rx_ctx, ssrc_any_inbound, &p->ctrl_video) ||
+            !init_srtp_ctx(&t->audio_tx_ctx, ssrc_any_outbound, &p->acc_audio) ||
+            !init_srtp_ctx(&t->audio_rx_ctx, ssrc_any_inbound, &p->ctrl_audio)) {
             release_transport(t);
             clear_pending(svc_idx);
             return kHAPError_Unknown;
@@ -1127,7 +1353,11 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
         if (HAPPlatformFileHandleRegister(
                 &t->video_handle, t->video_fd,
                 (HAPPlatformFileHandleEvent){.isReadyForReading = true},
-                on_video_udp_readable, t) != kHAPError_None) {
+                on_video_udp_readable, t) != kHAPError_None ||
+            HAPPlatformFileHandleRegister(
+                &t->audio_handle, t->audio_fd,
+                (HAPPlatformFileHandleEvent){.isReadyForReading = true},
+                on_audio_udp_readable, t) != kHAPError_None) {
             release_transport(t);
             return kHAPError_OutOfResources;
         }
@@ -1425,6 +1655,10 @@ void AppRelease(void) {
     if (cam.frame_timer) {
         HAPPlatformTimerDeregister(cam.frame_timer);
         cam.frame_timer = 0;
+    }
+    if (cam.audio_timer) {
+        HAPPlatformTimerDeregister(cam.audio_timer);
+        cam.audio_timer = 0;
     }
     if (cam.sweep_timer) {
         HAPPlatformTimerDeregister(cam.sweep_timer);

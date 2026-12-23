@@ -243,6 +243,24 @@ function buildSelectedRtpReq(sessionId, cmd, opts = {}) {
         ]);
         const video = tlvEncode([[0x04, rtpParams]]);
         entries.push([0x02, video]);
+        const audioCodecParams = tlvEncode([
+            [0x01, u8(1)],
+            [0x02, u8(0)],
+            [0x03, u8(1)],
+            [0x04, u8(opts.audioPtime ?? 20)],
+        ]);
+        const audioRtpParams = tlvEncode([
+            [0x01, u8(opts.audioPt ?? 110)],
+            [0x02, u32le(opts.audioSsrc ?? 0x55667788)],
+            [0x03, u16le(24)],
+            [0x04, f32le(opts.audioRtcpInterval ?? 0.5)],
+        ]);
+        const audio = tlvEncode([
+            [0x01, u16le(3)],
+            [0x02, audioCodecParams],
+            [0x03, audioRtpParams],
+        ]);
+        entries.push([0x03, audio]);
     }
     return tlvEncode(entries).toString('base64');
 }
@@ -270,7 +288,7 @@ function parseSetupEndpointsResp(b64) {
     };
 }
 
-async function runStreamSession(client, iids, suite, testSuspendResume) {
+async function runStreamSession(client, iids, suite, testSuspendResume, audioPtime = 20, micMuteIid = null) {
     const keyLen = suite === 1 ? 32 : 16;
     const sid = crypto.randomBytes(16);
     const ctrlVKey = crypto.randomBytes(keyLen);
@@ -305,6 +323,8 @@ async function runStreamSession(client, iids, suite, testSuspendResume) {
 
         const accKeys = makeSrtpKeys(resp.videoKey, resp.videoSalt);
         const ctrlKeys = makeSrtpKeys(ctrlVKey, ctrlVSalt);
+        const accAudioKeys = makeSrtpKeys(resp.audioKey, resp.audioSalt);
+        const ctrlAudioKeys = makeSrtpKeys(ctrlAKey, ctrlASalt);
 
         let rtpCount = 0;
         let rtcpCount = 0;
@@ -313,7 +333,12 @@ async function runStreamSession(client, iids, suite, testSuspendResume) {
         let sawFuA = false;
         let fuBuf = null;
         let fuType = 0;
-        let lastRtpTime = 0;
+
+        let audioRtpCount = 0;
+        let audioRtcpCount = 0;
+        let lastAudioSeq = null;
+        let lastAudioTs = null;
+        const expectedAudioStep = audioPtime === 60 ? 960 : 320;
 
         vSock.on('message', (msg) => {
             const ptByte = msg[1];
@@ -332,7 +357,6 @@ async function runStreamSession(client, iids, suite, testSuspendResume) {
             }
             lastSeq = rtp.seq;
             rtpCount++;
-            lastRtpTime = Date.now();
 
             const nalHdr = rtp.payload[0];
             const nalType = nalHdr & 0x1f;
@@ -356,37 +380,84 @@ async function runStreamSession(client, iids, suite, testSuspendResume) {
             }
         });
 
+        aSock.on('message', (msg) => {
+            const ptByte = msg[1];
+            if (ptByte >= 192 && ptByte <= 223) {
+                const sr = srtcpUnprotect(accAudioKeys, msg);
+                assert.equal(sr.pt, 200);
+                assert.equal(sr.ssrc, resp.audioSSRC);
+                audioRtcpCount++;
+                return;
+            }
+            const rtp = srtpUnprotect(accAudioKeys, msg, 0);
+            assert.equal(rtp.pt, 110);
+            assert.equal(rtp.ssrc, resp.audioSSRC);
+            if (lastAudioSeq !== null) {
+                assert.equal(rtp.seq, (lastAudioSeq + 1) & 0xffff, 'Audio RTP sequence gap');
+                assert.equal((rtp.ts - lastAudioTs) >>> 0, expectedAudioStep, 'Audio RTP timestamp step mismatch');
+            }
+            lastAudioSeq = rtp.seq;
+            lastAudioTs = rtp.ts;
+            if (audioPtime === 60) {
+                assert.equal(rtp.payload[0] & 0x03, 3, 'Expected Opus code-3 multi-frame packet for 60ms');
+                assert.equal(rtp.payload[1], 0x83, 'Expected VBR 3-frame count byte for 60ms');
+            } else {
+                assert.equal(rtp.payload[0] & 0x03, 0, 'Expected single-frame Opus packet for 20ms');
+            }
+            audioRtpCount++;
+        });
+
         // 2. START_SESSION
         await client.setCharacteristics({
-            [`1.${iids.selected}`]: buildSelectedRtpReq(sid, 1, { pt: 99, mtu: 1378, rtcpInterval: 0.5 }),
+            [`1.${iids.selected}`]: buildSelectedRtpReq(sid, 1, {
+                pt: 99, mtu: 1378, rtcpInterval: 0.5, audioPt: 110, audioPtime, audioRtcpInterval: 0.5,
+            }),
         });
         const stActive = await client.getCharacteristics([`1.${iids.status}`]);
         assert.equal(tlvMap(Buffer.from(stActive.characteristics[0].value, 'base64')).get(0x01)[0], 1, 'StreamingStatus must be In Use');
 
-        // Wait ~1.1s for >30 frames (SPS+PPS+IDR + P-frames + >=1 SRTCP SR)
+        // Wait ~1.15s for >30 video frames + Opus audio frames + >=1 video & audio SRTCP SR
         await delay(1150);
-        // Send an authenticated SRTCP Receiver Report back to exercise feedback()
-        const rr = srtcpProtectRR(ctrlKeys, 0x11223344, 1);
-        vSock.send(rr, resp.videoPort, ip);
+        // Send authenticated Video & Audio SRTCP Receiver Reports to exercise feedback()
+        vSock.send(srtcpProtectRR(ctrlKeys, 0x11223344, 1), resp.videoPort, ip);
+        aSock.send(srtcpProtectRR(ctrlAudioKeys, 0x55667788, 1), resp.audioPort, ip);
         await delay(150);
 
         assert(rtpCount >= 25, `Expected >=25 SRTP video packets, got ${rtpCount}`);
-        assert(rtcpCount >= 1, `Expected >=1 SRTCP Sender Report, got ${rtcpCount}`);
+        assert(rtcpCount >= 1, `Expected >=1 video SRTCP SR, got ${rtcpCount}`);
+        assert(audioRtpCount >= (audioPtime === 60 ? 12 : 35), `Expected Opus SRTP packets, got ${audioRtpCount}`);
+        assert(audioRtcpCount >= 1, `Expected >=1 audio SRTCP SR, got ${audioRtcpCount}`);
         assert(nalTypes.has(7) && nalTypes.has(8) && nalTypes.has(5) && nalTypes.has(1),
             `Missing expected H.264 NAL types (need 7,8,5,1), got ${[...nalTypes]}`);
         assert(sawFuA, 'Expected FU-A fragmentation for IDR frame');
+
+        if (micMuteIid !== null) {
+            await client.setCharacteristics({ [`1.${micMuteIid}`]: true });
+            await delay(120);
+            const mutedAudio = audioRtpCount;
+            const mutedVideo = rtpCount;
+            await delay(250);
+            assert.equal(audioRtpCount, mutedAudio, 'Audio SRTP continued while Microphone.Mute=true');
+            assert(rtpCount > mutedVideo, 'Video SRTP stopped when only Microphone was muted');
+            await client.setCharacteristics({ [`1.${micMuteIid}`]: false });
+            await delay(250);
+            assert(audioRtpCount > mutedAudio + 3, 'Audio SRTP did not resume after unmuting');
+        }
 
         if (testSuspendResume) {
             // 3. SUSPEND -> verify stream pauses -> RESUME -> verify fresh packets
             await client.setCharacteristics({ [`1.${iids.selected}`]: buildSelectedRtpReq(sid, 2) });
             await delay(150);
             const pausedCount = rtpCount;
+            const pausedAudio = audioRtpCount;
             await delay(250);
-            assert.equal(rtpCount, pausedCount, 'SRTP packets continued while suspended');
+            assert.equal(rtpCount, pausedCount, 'Video SRTP continued while suspended');
+            assert.equal(audioRtpCount, pausedAudio, 'Audio SRTP continued while suspended');
 
             await client.setCharacteristics({ [`1.${iids.selected}`]: buildSelectedRtpReq(sid, 3) });
             await delay(1100);
-            assert(rtpCount > pausedCount + 5, 'Stream did not resume after RESUME_SESSION');
+            assert(rtpCount > pausedCount + 5, 'Video did not resume after RESUME_SESSION');
+            assert(audioRtpCount > pausedAudio + 5, 'Audio did not resume after RESUME_SESSION');
         }
 
         // 4. END_SESSION -> verify Available and silence
@@ -395,10 +466,12 @@ async function runStreamSession(client, iids, suite, testSuspendResume) {
         assert.equal(tlvMap(Buffer.from(stAfter.characteristics[0].value, 'base64')).get(0x01)[0], 0, 'StreamingStatus must return to Available');
         await delay(150);
         const stoppedCount = rtpCount;
+        const stoppedAudio = audioRtpCount;
         await delay(250);
-        assert.equal(rtpCount, stoppedCount, 'SRTP packets continued after END_SESSION');
+        assert.equal(rtpCount, stoppedCount, 'Video SRTP continued after END_SESSION');
+        assert.equal(audioRtpCount, stoppedAudio, 'Audio SRTP continued after END_SESSION');
 
-        return { rtpCount, rtcpCount, nalTypes: [...nalTypes].sort((a, b) => a - b) };
+        return { rtpCount, rtcpCount, audioRtpCount, audioRtcpCount, nalTypes: [...nalTypes].sort((a, b) => a - b) };
     } finally {
         vSock.close();
         aSock.close();
@@ -480,16 +553,17 @@ async function test() {
     const badResp = parseSetupEndpointsResp((await client.getCharacteristics([`1.${slot0.setup}`])).characteristics[0].value);
     assert.equal(badResp.status, 2, 'Disabled SRTP suite must return Error');
 
-    // Session 1: AES_CM_128_HMAC_SHA1_80 + suspend/resume + SRTCP RR + clean END
+    // Session 1: AES_CM_128_HMAC_SHA1_80 (20ms Opus) + Microphone.Mute + suspend/resume + SRTCP RR + clean END
+    const micMuteIid = findIid(micSvcs[0], '11A');
     const countSockets = () => execFileSync('lsof', ['-nP', '-a', '-p', String(proc.pid), '-iUDP'], { encoding: 'utf8' })
         .trim().split('\n').length - 1;
     const udpBefore = countSockets();
-    const s1 = await runStreamSession(client, slot0, 0, true);
-    console.log(`SRTP AES-128 stream passed (${s1.rtpCount} RTP, ${s1.rtcpCount} RTCP SR, NALs [${s1.nalTypes}])`);
+    const s1 = await runStreamSession(client, slot0, 0, true, 20, micMuteIid);
+    console.log(`SRTP AES-128 video+audio(20ms) + Mute passed (V:${s1.rtpCount}/${s1.rtcpCount}, A:${s1.audioRtpCount}/${s1.audioRtcpCount}, NALs [${s1.nalTypes}])`);
 
-    // Session 2: repeated session on slot 1 with AES_CM_256_HMAC_SHA1_80
-    const s2 = await runStreamSession(client, slot1, 1, false);
-    console.log(`Repeated SRTP AES-256 stream passed (${s2.rtpCount} RTP, ${s2.rtcpCount} RTCP SR)`);
+    // Session 2: repeated session on slot 1 with AES_CM_256_HMAC_SHA1_80 + 60ms packed Opus
+    const s2 = await runStreamSession(client, slot1, 1, false, 60, null);
+    console.log(`Repeated SRTP AES-256 video+audio(60ms) passed (V:${s2.rtpCount}/${s2.rtcpCount}, A:${s2.audioRtpCount}/${s2.audioRtcpCount})`);
     assert.equal(countSockets(), udpBefore, 'UDP socket leak detected after repeated stream sessions');
 
     // Disconnect cleanup test: start a stream, close HAP TCP abruptly without END_SESSION

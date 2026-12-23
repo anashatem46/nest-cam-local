@@ -71,7 +71,8 @@ def generate_cam_fixtures():
     header = root / 'cam_fixtures.h'
     h264_path = root / 'fixture_640x360.h264'
     jpg_path = root / 'fixture_640x360.jpg'
-    if not h264_path.exists() or not jpg_path.exists():
+    opus_path = root / 'fixture_16k_440hz.opus'
+    if not h264_path.exists() or not jpg_path.exists() or not opus_path.exists():
         ff = find_ffmpeg()
         sp.run([ff, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
                 '-i', 'testsrc2=size=640x360:rate=30:duration=1',
@@ -82,8 +83,14 @@ def generate_cam_fixtures():
                 '-i', 'testsrc2=size=640x360:rate=1:duration=1',
                 '-frames:v', '1', '-q:v', '8',
                 '-f', 'image2', '-y', str(jpg_path)], check=True)
+        sp.run([ff, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+                '-i', 'sine=frequency=440:sample_rate=16000:duration=1',
+                '-c:a', 'libopus', '-ar', '16000', '-ac', '1', '-b:a', '24k',
+                '-frame_duration', '20', '-application', 'voip',
+                '-f', 'ogg', '-y', str(opus_path)], check=True)
     if header.exists() and header.stat().st_mtime >= max(
-            h264_path.stat().st_mtime, jpg_path.stat().st_mtime, (src / 'build.py').stat().st_mtime):
+            h264_path.stat().st_mtime, jpg_path.stat().st_mtime,
+            opus_path.stat().st_mtime, (src / 'build.py').stat().st_mtime):
         return header
 
     raw = h264_path.read_bytes()
@@ -115,6 +122,30 @@ def generate_cam_fixtures():
         entries.append((len(packed), len(nal), is_last))
         packed.extend(nal)
 
+    # Extract raw 20ms Opus frames from Ogg container (skip OpusHead/OpusTags and priming frame 0)
+    ogg = opus_path.read_bytes()
+    ogg_pkts, cur, pos_o = [], bytearray(), 0
+    while pos_o + 27 <= len(ogg):
+        assert ogg[pos_o:pos_o+4] == b'OggS', 'Invalid Ogg Opus fixture'
+        nseg = ogg[pos_o+26]
+        segs = ogg[pos_o+27:pos_o+27+nseg]
+        p = pos_o + 27 + nseg
+        for s in segs:
+            cur.extend(ogg[p:p+s])
+            p += s
+            if s < 255:
+                ogg_pkts.append(bytes(cur))
+                cur.clear()
+        pos_o = p
+    opus_frames = [pkt for pkt in ogg_pkts if not pkt.startswith((b'OpusHead', b'OpusTags'))][1:]
+    assert len(opus_frames) >= 45, f'Too few Opus frames: {len(opus_frames)}'
+    opus_packed = bytearray()
+    opus_entries = []
+    for frm in opus_frames:
+        assert len(frm) >= 2 and len(frm) < 252, 'Unexpected Opus frame length'
+        opus_entries.append((len(opus_packed), len(frm)))
+        opus_packed.extend(frm)
+
     jpg = jpg_path.read_bytes()
     assert jpg[:2] == b'\xff\xd8' and jpg[-2:] == b'\xff\xd9', 'Invalid JPEG fixture'
 
@@ -130,7 +161,9 @@ def generate_cam_fixtures():
         f'#define CAM_JPEG_LEN {len(jpg)}u',
         f'#define CAM_H264_NAL_COUNT {len(entries)}u',
         f'#define CAM_H264_AU_COUNT {au_count}u',
+        f'#define CAM_OPUS_FRAME_COUNT {len(opus_entries)}u',
         'typedef struct { uint32_t offset; uint32_t length; uint8_t is_last_in_au; } cam_nal_t;',
+        'typedef struct { uint16_t offset; uint16_t length; } cam_opus_t;',
         'static const uint8_t cam_jpeg_data[] = {',
         fmt_bytes(jpg),
         '};',
@@ -139,6 +172,12 @@ def generate_cam_fixtures():
         '};',
         'static const cam_nal_t cam_h264_nals[] = {',
         *[f'    {{{off}u, {ln}u, {last}u}},' for off, ln, last in entries],
+        '};',
+        'static const uint8_t cam_opus_data[] = {',
+        fmt_bytes(opus_packed),
+        '};',
+        'static const cam_opus_t cam_opus_frames[] = {',
+        *[f'    {{{off}u, {ln}u}},' for off, ln in opus_entries],
         '};',
         '',
     ]
