@@ -210,5 +210,54 @@ wait "$SUP" || true
 [ ! -e "$TDIR" ]
 rm -rf "$PROOT" "$LOG"
 echo "[PASS] 9. Process identity safety (/proc/PID/exe mismatch never kills unrelated process)"
-echo "ALL 9 SUPERVISOR FUNCTIONAL TESTS PASSED"
+
+# ---- Test 10: Per-process CPU attribution (usr/sys/irq/sirq, hap/rtsp/sup, irqs/s, dt) ----
+TDIR="/tmp/tc-attr"
+PROOT="/tmp/pr-attr"
+LOG="/tmp/log-attr"
+rm -rf "$TDIR" "$PROOT" "$LOG"
+mkdir -p "$TDIR/state" "$PROOT/net" "$PROOT/953" "$PROOT/1045"
+cp /dummy "$TDIR/nest-hap-cam"
+chmod 700 "$TDIR/nest-hap-cam"
+echo "host=127.0.0.1" > "$TDIR/local.conf"
+chmod 600 "$TDIR/local.conf"
+echo "1000.00 800.00" > "$PROOT/uptime"
+printf "cpu  1000 0 1000 8000 0 100 200 0 0 0\nintr 10000 0 0\n" > "$PROOT/stat"
+echo "953 (nest rtsp) S 1 1 1 0 -1 0 0 0 0 0 100 50 0 0 20 0 1" > "$PROOT/953/stat"
+printf "MemTotal: 135292 kB\nMemFree: 106800 kB\n" > "$PROOT/meminfo"
+printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0F00000A:022A 0500000A:AD80 01 000000B0:00000000\n" > "$PROOT/net/tcp"
+
+TRIAL_DIR="$TDIR" TRIAL_PROC="$PROOT" TRIAL_MAX_SECONDS=20 TRIAL_SAMPLE_INTERVAL=1 \
+    /n/trial-supervisor.sh 10.0.0.15 953 1045 0500000A >"$LOG" 2>&1 &
+SUP=$!
+HAP=""
+for _ in 1 2 3 4 5; do
+    HAP="$(awk -F= "/launched HAP_PID=/{print \$2}" "$LOG" 2>/dev/null || true)"
+    [ -n "$HAP" ] && break
+    sleep 1
+done
+[ -n "$HAP" ]
+mkdir -p "$PROOT/$HAP" "$PROOT/$SUP"
+ln -s "$TDIR/nest-hap-cam" "$PROOT/$HAP/exe"
+printf "VmRSS:\t1704 kB\n" > "$PROOT/$HAP/status"
+echo "$HAP (nest-hap-cam) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1" > "$PROOT/$HAP/stat"
+echo "$SUP (trial-sup) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1" > "$PROOT/$SUP/stat"
+
+# Wait 1 tick to let baseline settle, then inject exact +500 jiffies over dt=5s:
+# usr=+150 (30%), sys=+125 (25%), idle=+125 (25%), irq=+25 (5%), sirq=+75 (15%) => cpu=75%
+# hap=+100 (20%), rtsp=+150 (30%), sup=+10 (2%), intr=+2500 (500/s)
+sleep 1
+echo "1005.00 801.25" > "$PROOT/uptime"
+printf "cpu  1150 0 1125 8125 0 125 275 0 0 0\nintr 12500 0 0\n" > "$PROOT/stat"
+echo "$HAP (nest-hap-cam) S 1 1 1 0 -1 0 0 0 0 0 60 40 0 0 20 0 1" > "$PROOT/$HAP/stat"
+echo "953 (nest rtsp) S 1 1 1 0 -1 0 0 0 0 0 200 100 0 0 20 0 1" > "$PROOT/953/stat"
+echo "$SUP (trial-sup) S 1 1 1 0 -1 0 0 0 0 0 2 3 2 3 20 0 1" > "$PROOT/$SUP/stat"
+sleep 2
+kill -TERM "$SUP" 2>/dev/null || true
+wait "$SUP" || true
+grep -q "dt=5s cpu=75% (usr=30% sys=25% irq=5% sirq=15%) proc(hap=20% rtsp=30% sup=2%) irqs=500/s" "$LOG" || { cat "$LOG"; exit 1; }
+[ ! -e "$TDIR" ]
+rm -rf "$PROOT" "$LOG"
+echo "[PASS] 10. Per-process CPU attribution (usr/sys/irq/sirq, hap/rtsp/sup, irqs/s, dt)"
+echo "ALL 10 SUPERVISOR FUNCTIONAL TESTS PASSED"
 '
