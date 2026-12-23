@@ -555,6 +555,8 @@ async function test() {
 
     proc = spawn(runCmd, runArgs([home, ip, '--enroll', '--rtsp', rtspConf]), { stdio: ['ignore', 'ignore', 'pipe'] });
     exited = once(proc, 'exit');
+    let stderrBuf = '';
+    proc.stderr.on('data', (d) => { stderrBuf += String(d); });
     const first = await Promise.race([once(proc.stderr, 'data'), exited]);
     assert.match(String(first[0]), /Native HAP TCP 51930/);
     if (process.env.NEST_MEASURE)
@@ -848,6 +850,8 @@ async function test() {
     await client.close();
     proc.kill('SIGTERM');
     assert.deepEqual(await exited, [0, null]);
+    assert.match(stderrBuf, /\[hap\] talkback\(release\): .*toc=0x[0-9a-f]{2} mode\(silk=\d+ hyb=\d+ celt=\d+\) avgB=\d+/,
+        'Expected inbound Opus TOC and codec-mode diagnostic in stderr');
 
     // 6. Round 5: Verify optional --half-duplex-talk fallback (off by default, opt-in pauses mic during active talkback and resumes after idle)
     proc = spawn(runCmd, runArgs([home, ip, '--rtsp', rtspConf, '--half-duplex-talk']), { stdio: ['ignore', 'ignore', 'pipe'] });

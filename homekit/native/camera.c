@@ -231,6 +231,11 @@ typedef struct {
     uint32_t talk_dec_err;
     uint32_t talk_tx_ok;
     uint32_t talk_tx_drop;
+    uint32_t talk_silk_pkts;
+    uint32_t talk_hybrid_pkts;
+    uint32_t talk_celt_pkts;
+    uint32_t talk_bytes;
+    uint8_t talk_last_toc;
     bool suspended;
 } cam_transport_t;
 
@@ -346,14 +351,23 @@ static void log_talkback_stats(cam_transport_t *t, const char *reason) {
     if (!t)
         return;
     if (t->talk_rx_pkts || t->talk_auth_err || t->talk_dec_err || t->talk_tx_ok || t->talk_tx_drop) {
-        fprintf(stderr, "[hap] talkback(%s): rx=%u ok=%u drop=%u auth_err=%u dec_err=%u\n",
+        uint32_t avg_b = t->talk_rx_pkts ? (t->talk_bytes / t->talk_rx_pkts) : 0;
+        fprintf(stderr,
+                "[hap] talkback(%s): rx=%u ok=%u drop=%u auth_err=%u dec_err=%u "
+                "toc=0x%02x mode(silk=%u hyb=%u celt=%u) avgB=%u\n",
                 reason, t->talk_rx_pkts, t->talk_tx_ok, t->talk_tx_drop,
-                t->talk_auth_err, t->talk_dec_err);
+                t->talk_auth_err, t->talk_dec_err, (unsigned)t->talk_last_toc,
+                t->talk_silk_pkts, t->talk_hybrid_pkts, t->talk_celt_pkts, avg_b);
         t->talk_rx_pkts = 0;
         t->talk_auth_err = 0;
         t->talk_dec_err = 0;
         t->talk_tx_ok = 0;
         t->talk_tx_drop = 0;
+        t->talk_silk_pkts = 0;
+        t->talk_hybrid_pkts = 0;
+        t->talk_celt_pkts = 0;
+        t->talk_bytes = 0;
+        t->talk_last_toc = 0;
     }
 }
 
@@ -541,19 +555,13 @@ static void send_audio_opus_frame(cam_transport_t *t, const uint8_t *frame, size
 }
 
 static uint8_t pcm16_to_ulaw(int16_t sample) {
-    const int bias = 0x84;
-    const int clip = 32635;
-    int sign = 0;
-    int mag = (int)sample;
-    if (mag < 0) {
-        sign = 0x80;
-        mag = -mag;
-    }
-    if (mag > clip)
-        mag = clip;
-    mag += bias;
-    int exp = 7;
-    for (int mask = 0x4000; (mag & mask) == 0 && exp > 0; --exp, mask >>= 1) {}
+    int sign = (sample < 0) ? 0x80 : 0;
+    int mag = (sample < 0) ? -(int)sample : (int)sample;
+    if (mag > 32635)
+        mag = 32635;
+    mag += 0x84;
+    // mag is in [0x84..0x7fff]; single-cycle ARMv6 CLZ replaces bit-scan loop (bit-exact across all int16).
+    int exp = (31 - __builtin_clz((unsigned)mag)) - 7;
     int mant = (mag >> (exp + 3)) & 0x0f;
     return (uint8_t)~(sign | (exp << 4) | mant);
 }
@@ -648,9 +656,20 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
         }
         t->last_talk_ms = now;
         t->talk_rx_pkts++;
+        size_t pay_len = rtp_end - off;
+        uint8_t toc = buf[off];
+        uint8_t cfg = toc >> 3;
+        t->talk_last_toc = toc;
+        t->talk_bytes += (uint32_t)pay_len;
+        if (cfg < 12)
+            t->talk_silk_pkts++;
+        else if (cfg < 16)
+            t->talk_hybrid_pkts++;
+        else
+            t->talk_celt_pkts++;
 
         int16_t pcm8[960];
-        opus_int32 decoded = opus_decode(cam.opus_dec, buf + off, (opus_int32)(rtp_end - off),
+        opus_int32 decoded = opus_decode(cam.opus_dec, buf + off, (opus_int32)pay_len,
                                          pcm8, 960, 0);
         if (decoded <= 0) {
             t->talk_dec_err++;
@@ -2159,6 +2178,7 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
             fputs("Native HAP camera stopped: opus_decoder_create failed\n", stderr);
             exit(1);
         }
+        opus_decoder_ctl(cam.opus_dec, OPUS_SET_COMPLEXITY(0));
     }
     (void)HAPPlatformTimerRegister(&cam.sweep_timer, HAPPlatformClockGetCurrent() + 1000, sweep_tick, NULL);
     if (native_motion_file) {
