@@ -9,7 +9,8 @@
 #       </dev/null >/tmp/nest-hap-trial/supervisor.log 2>&1 &
 set -eu
 
-TRIAL_DIR="/tmp/nest-hap-trial"
+TRIAL_DIR="${TRIAL_DIR:-/tmp/nest-hap-trial}"
+PROC_ROOT="${TRIAL_PROC:-/proc}"
 BIN="$TRIAL_DIR/nest-hap-cam"
 STATE="$TRIAL_DIR/state"
 CONF="$TRIAL_DIR/local.conf"
@@ -18,21 +19,23 @@ BASE_RTSP_PID="${2:?missing BASE_RTSP_PID}"
 BASE_ONVIF_PID="${3:?missing BASE_ONVIF_PID}"
 # Optional little-endian /proc/net/tcp hex IP of DVR (e.g. 0501A8C0 for 192.168.1.x)
 DVR_HEX_IP="${4:-}"
+# Compute little-endian hex IP of CAM_IP for exact local endpoint matching (e.g. 0F01A8C0:022A)
+LOCAL_HEX_IP="$(echo "$CAM_IP" | awk -F. 'NF==4 { printf "%02X%02X%02X%02X", $4, $3, $2, $1 }')"
 
-MAX_SECONDS=300
-SAMPLE_INTERVAL=5
-MAX_CPU_PCT=85
+MAX_SECONDS="${TRIAL_MAX_SECONDS:-300}"
+SAMPLE_INTERVAL="${TRIAL_SAMPLE_INTERVAL:-5}"
+MAX_CPU_PCT="${TRIAL_MAX_CPU_PCT:-85}"
 MAX_CPU_STREAK=2
-MAX_HAP_RSS_KB=16384
-MIN_MEMFREE_KB=65536
-MAX_DVR_TXQ_BYTES=150000
+MAX_HAP_RSS_KB="${TRIAL_MAX_HAP_RSS_KB:-16384}"
+MIN_MEMFREE_KB="${TRIAL_MIN_MEMFREE_KB:-65536}"
+MAX_DVR_TXQ_BYTES="${TRIAL_MAX_DVR_TXQ_BYTES:-150000}"
 MAX_DVR_TXQ_STREAK=2
 
 HAP_PID=""
 STOP_REASON="completed"
 
 now_mono() {
-    awk '{print int($1)}' /proc/uptime
+    awk '{print int($1)}' "$PROC_ROOT/uptime"
 }
 
 read_cpu_pair() {
@@ -40,22 +43,30 @@ read_cpu_pair() {
         tot = $2+$3+$4+$5+$6+$7+$8
         idle = $5 + $6
         print tot, idle
-    }' /proc/stat
+    }' "$PROC_ROOT/stat"
+}
+
+is_hap_alive() {
+    [ -d "/proc/$1" ] || return 1
+    case "$(awk '/^State:/{print $2}' "/proc/$1/status" 2>/dev/null || true)" in
+        Z|X|"") return 1 ;;
+    esac
+    return 0
 }
 
 stop_verified_hap() {
     [ -n "$HAP_PID" ] || return 0
-    if [ -d "/proc/$HAP_PID" ]; then
-        exe="$(readlink "/proc/$HAP_PID/exe" 2>/dev/null || true)"
+    if is_hap_alive "$HAP_PID"; then
+        exe="$(readlink "$PROC_ROOT/$HAP_PID/exe" 2>/dev/null || true)"
         if [ "$exe" = "$BIN" ]; then
             kill -TERM "$HAP_PID" 2>/dev/null || true
             w=0
-            while [ "$w" -lt 10 ] && [ -d "/proc/$HAP_PID" ]; do
+            while [ "$w" -lt 10 ] && is_hap_alive "$HAP_PID"; do
                 sleep 1
                 w=$((w + 1))
             done
-            if [ -d "/proc/$HAP_PID" ]; then
-                exe="$(readlink "/proc/$HAP_PID/exe" 2>/dev/null || true)"
+            if is_hap_alive "$HAP_PID"; then
+                exe="$(readlink "$PROC_ROOT/$HAP_PID/exe" 2>/dev/null || true)"
                 [ "$exe" = "$BIN" ] && kill -KILL "$HAP_PID" 2>/dev/null || true
             fi
         fi
@@ -79,8 +90,8 @@ trap '' HUP
 
 # Pre-flight verification of existing services before starting trial process
 [ -x "$BIN" ] && [ -d "$STATE" ] && [ -f "$CONF" ] || { STOP_REASON="missing-trial-files"; exit 1; }
-[ -d "/proc/$BASE_RTSP_PID" ] || { STOP_REASON="rtsp-pid-missing"; exit 1; }
-[ -d "/proc/$BASE_ONVIF_PID" ] || { STOP_REASON="onvif-pid-missing"; exit 1; }
+[ -d "$PROC_ROOT/$BASE_RTSP_PID" ] || { STOP_REASON="rtsp-pid-missing"; exit 1; }
+[ -d "$PROC_ROOT/$BASE_ONVIF_PID" ] || { STOP_REASON="onvif-pid-missing"; exit 1; }
 
 START_MONO="$(now_mono)"
 echo "[supervisor] starting nest-hap-cam ip=$CAM_IP max=${MAX_SECONDS}s mono=$START_MONO"
@@ -101,30 +112,30 @@ while true; do
     elapsed=$((cur_mono - START_MONO))
 
     # 1. Check if nest-hap-cam exited on its own (e.g. pairing removal -> exit 0)
-    if ! kill -0 "$HAP_PID" 2>/dev/null; then
+    if ! is_hap_alive "$HAP_PID"; then
         STOP_REASON="hap-exited"
         break
     fi
 
-    # 2. Hard 5-minute monotonic timeout
+    # 2. Hard monotonic timeout (default 300s)
     if [ "$elapsed" -ge "$MAX_SECONDS" ]; then
-        STOP_REASON="timeout-300s"
+        STOP_REASON="timeout-${MAX_SECONDS}s"
         break
     fi
 
     # 3. Existing service protection (must never interrupt nest_rtsp or nest_onvif)
-    if [ ! -d "/proc/$BASE_RTSP_PID" ]; then
+    if [ ! -d "$PROC_ROOT/$BASE_RTSP_PID" ]; then
         STOP_REASON="abort-rtsp-pid-gone"
         break
     fi
-    if [ ! -d "/proc/$BASE_ONVIF_PID" ]; then
+    if [ ! -d "$PROC_ROOT/$BASE_ONVIF_PID" ]; then
         STOP_REASON="abort-onvif-pid-gone"
         break
     fi
 
     # 4. DVR RTSP connection & Wi-Fi (-83 dBm) tx_queue protection
     if [ -n "$DVR_HEX_IP" ]; then
-        dvr_info="$(awk -v dip="$DVR_HEX_IP" '
+        dvr_info="$(awk -v lip="$LOCAL_HEX_IP" -v dip="$DVR_HEX_IP" '
             function hex2dec(h,    i, c, v, n) {
                 n = 0; h = toupper(h)
                 for (i = 1; i <= length(h); i++) {
@@ -135,14 +146,14 @@ while true; do
                 }
                 return n
             }
-            NR>1 && $2 ~ /:022A$/ && $3 ~ ("^" dip ":") && $4 == "01" {
+            NR>1 && $2 == (lip ":022A") && $3 ~ ("^" dip ":") && $4 == "01" {
                 c++
                 split($5, q, ":")
                 tx = hex2dec(q[1])
                 if (tx > maxq) maxq = tx
             }
             END { printf "%d %d\n", c+0, maxq+0 }
-        ' /proc/net/tcp 2>/dev/null || echo "0 0")"
+        ' "$PROC_ROOT/net/tcp" 2>/dev/null || echo "0 0")"
         dvr_conns="$(echo "$dvr_info" | awk '{print $1}')"
         dvr_txq="$(echo "$dvr_info" | awk '{print $2}')"
         if [ "$dvr_conns" -lt 1 ]; then
@@ -186,8 +197,8 @@ while true; do
     fi
 
     # 6. Memory thresholds (HAP VmRSS > 16 MiB or system MemFree < 64 MiB)
-    hap_rss="$(awk '/^VmRSS:/{print $2}' "/proc/$HAP_PID/status" 2>/dev/null || echo 0)"
-    mem_free="$(awk '/^MemFree:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    hap_rss="$(awk '/^VmRSS:/{print $2}' "$PROC_ROOT/$HAP_PID/status" 2>/dev/null || echo 0)"
+    mem_free="$(awk '/^MemFree:/{print $2}' "$PROC_ROOT/meminfo" 2>/dev/null || echo 0)"
     if [ "$hap_rss" -gt "$MAX_HAP_RSS_KB" ]; then
         STOP_REASON="abort-hap-rss-${hap_rss}kB"
         break
