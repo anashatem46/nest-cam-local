@@ -32,6 +32,7 @@ uint16_t native_port = NATIVE_HAP_PORT;
 char native_serial[13];
 const char *native_rtsp_conf;
 const char *native_motion_file;
+bool native_half_duplex_talk;
 static int dir = -1;
 static int orig_cwd = -1;
 static bool initialize, enroll;
@@ -525,7 +526,7 @@ static void stop(int sig) { stopping = 1; }
 
 void native_open(int argc, char **argv) {
     require(argc >= 3,
-            "usage: nest-hap NEW_DIRECTORY --init [--seed-file FILE] | DIRECTORY PRIVATE_IPV4 [--enroll] [--rtsp FILE] [--motion-file FILE] [--seed-file FILE]");
+            "usage: nest-hap NEW_DIRECTORY --init [--seed-file FILE] | DIRECTORY PRIVATE_IPV4 [--enroll] [--rtsp FILE] [--motion-file FILE] [--seed-file FILE] [--half-duplex-talk]");
     umask(077);
     require(!setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0}), "core limit");
     initialize = !strcmp(argv[2], "--init");
@@ -549,6 +550,8 @@ void native_open(int argc, char **argv) {
             } else if (!strcmp(argv[i], "--seed-file") && i + 1 < argc) {
                 require(!seed_file_path, "duplicate --seed-file");
                 seed_file_path = argv[++i];
+            } else if (!strcmp(argv[i], "--half-duplex-talk")) {
+                native_half_duplex_talk = true;
             } else {
                 require(false, "unknown or incomplete option");
             }

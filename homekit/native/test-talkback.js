@@ -848,8 +848,46 @@ async function test() {
     await client.close();
     proc.kill('SIGTERM');
     assert.deepEqual(await exited, [0, null]);
+
+    // 6. Round 5: Verify optional --half-duplex-talk fallback (off by default, opt-in pauses mic during active talkback and resumes after idle)
+    proc = spawn(runCmd, runArgs([home, ip, '--rtsp', rtspConf, '--half-duplex-talk']), { stdio: ['ignore', 'ignore', 'pipe'] });
+    exited = once(proc, 'exit');
+    const firstHd = await Promise.race([once(proc.stderr, 'data'), exited]);
+    assert.match(String(firstHd[0]), /Native HAP TCP 51930/);
+    if (process.env.NEST_MEASURE)
+        proc.stderr.pipe(process.stderr, { end: false });
+    const clientHd = new HttpClient(id, ip, port, keys, { usePersistentConnections: true });
+    const sHd = await startStream(clientHd, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20, 2);
+    await delay(400);
+    const micPre = sHd.counts().aPkts;
+    assert(micPre >= 8, `Expected normal mic packets before talkback in half-duplex mode, got ${micPre}`);
+    const spkBeforeHd = mock.stats.speakerFrames.length;
+    const micAtTalkStart = sHd.counts().aPkts;
+    let seqHd = 500, tsHd = 4800;
+    for (let i = 0; i < 20; i++) {
+        const pkt = srtpProtect(sHd.ctrlAKeys, 110, seqHd++, tsHd, 0xdddd0001, opusFrames[i % opusFrames.length]);
+        tsHd = (tsHd + 480) >>> 0;
+        sHd.aSock.send(pkt, sHd.accAudioPort, ip);
+        await delay(20);
+    }
+    const micDuringTalk = sHd.counts().aPkts - micAtTalkStart;
+    assert(micDuringTalk <= 3, `Expected mic paused during active half-duplex talkback, got ${micDuringTalk} packets`);
+    assert(mock.stats.speakerFrames.length - spkBeforeHd >= 18, `Expected speaker frames delivered in half-duplex mode`);
+    // Wait >400ms idle and confirm mic resumes automatically
+    await delay(700);
+    const micAfterResume = sHd.counts().aPkts - (micAtTalkStart + micDuringTalk);
+    assert(micAfterResume >= 5, `Expected mic to resume automatically after half-duplex talkback idle, got ${micAfterResume}`);
+    await sHd.stop();
+    await delay(300);
+    assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after half-duplex round');
+    assert.equal(mock.stats.teardowns, 5, 'Expected TEARDOWN on all 5 sessions');
+    console.log(`Optional --half-duplex-talk verified (mic pre=${micPre}, during=${micDuringTalk}, resumed=${micAfterResume})`);
+
+    await clientHd.close();
+    proc.kill('SIGTERM');
+    assert.deepEqual(await exited, [0, null]);
     rtspServer.close();
-    console.log('ALL native HomeKit two-way audio (Speaker/SRTP/Opus 16+24kHz 20+60ms/RTSP track3) checks passed');
+    console.log('ALL native HomeKit two-way audio (Speaker/SRTP/Opus 16+24kHz 20+60ms/RTSP track3 + half-duplex) checks passed');
 }
 
 const timeout = setTimeout(() => { console.error('Talkback test timeout'); process.exit(1); }, runner.length ? 180000 : 45000);
