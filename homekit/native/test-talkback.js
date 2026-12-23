@@ -472,7 +472,7 @@ async function discover() {
     } finally { sock.close(); }
 }
 
-async function startStream(client, setupIid, selIid, suite, ptime) {
+async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCode = 1) {
     const sid = crypto.randomBytes(16);
     const vSock = dgram.createSocket('udp4');
     const aSock = dgram.createSocket('udp4');
@@ -500,14 +500,22 @@ async function startStream(client, setupIid, selIid, suite, ptime) {
     const accAKeys = makeSrtpKeys(aSrtp.get(0x02), aSrtp.get(0x03));
     const ctrlAKeys = makeSrtpKeys(ctrlAKey, ctrlASalt);
 
-    let vPkts = 0, aPkts = 0;
+    let vPkts = 0, aPkts = 0, lastATs = null;
+    const expectedTick = (sampleRateCode === 2 ? 480 : 320) * (ptime === 60 ? 3 : 1);
     vSock.on('message', (m) => { if (m[1] < 192 || m[1] > 223) { srtpUnprotect(accVKeys, m); vPkts++; } });
-    aSock.on('message', (m) => { if (m[1] < 192 || m[1] > 223) { srtpUnprotect(accAKeys, m); aPkts++; } });
+    aSock.on('message', (m) => {
+        if (m[1] < 192 || m[1] > 223) {
+            const r = srtpUnprotect(accAKeys, m);
+            if (lastATs !== null) assert.equal((r.ts - lastATs) >>> 0, expectedTick, `Expected audio RTP tick ${expectedTick}`);
+            lastATs = r.ts;
+            aPkts++;
+        }
+    });
 
     const startSel = tlvEncode([
         [0x01, tlvEncode([[0x01, sid], [0x02, u8(1)]])],
         [0x02, tlvEncode([[0x04, tlvEncode([[0x01, u8(99)], [0x02, u32le(0x1122)], [0x03, u16le(300)], [0x04, f32le(0.5)], [0x05, u16le(1378)]])]])],
-        [0x03, tlvEncode([[0x01, u16le(3)], [0x02, tlvEncode([[0x01, u8(1)], [0x02, u8(0)], [0x03, u8(1)], [0x04, u8(ptime)]])], [0x03, tlvEncode([[0x01, u8(110)], [0x02, u32le(0x3344)], [0x03, u16le(24)], [0x04, f32le(0.5)]])]])],
+        [0x03, tlvEncode([[0x01, u8(3)], [0x02, tlvEncode([[0x01, u8(1)], [0x02, u8(0)], [0x03, u8(sampleRateCode)], [0x04, u8(ptime)]])], [0x03, tlvEncode([[0x01, u8(110)], [0x02, u32le(0x3344)], [0x03, u16le(24)], [0x04, f32le(0.5)]])]])],
     ]).toString('base64');
     await client.setCharacteristics({ [`1.${selIid}`]: startSel });
 
@@ -548,23 +556,54 @@ async function test() {
     const keys = pc.getLongTermData();
     const client = new HttpClient(id, ip, port, keys, { usePersistentConnections: true });
 
-    // 1. Verify Speaker (0x113) + Mute (0x11A) + Volume (0x119) + Microphone (0x112) in /accessories
+    // 1. Verify HAP /accessories layout matches HAP-NodeJS/Scrypted/go2rtc iOS expectations:
+    //    - Strictly ascending service IIDs
+    //    - CameraRTPStreamManagement primary=false, SetupEndpoints initial value ""
+    //    - SupportedAudioStreamConfiguration: 1-byte Opus (0x03) + 16 kHz & 24 kHz VBR
+    //    - Microphone (0x112) & Speaker (0x113) both expose Mute (0x11A) + Volume (0x119)
     const acc = (await client.getAccessories()).accessories[0];
+    for (let i = 1; i < acc.services.length; i++) {
+        assert(acc.services[i].iid > acc.services[i - 1].iid,
+            `Service IIDs must be strictly ascending: ${acc.services.map((s) => s.iid)}`);
+    }
     const normType = (t) => t.toUpperCase().replace(/^0+/, '').split('-')[0];
     const camSvcs = acc.services.filter((s) => normType(s.type) === '110');
     const micSvc = acc.services.find((s) => normType(s.type) === '112');
     const spkSvc = acc.services.find((s) => normType(s.type) === '113');
     assert.equal(camSvcs.length, 2, 'Expected 2 CameraRTPStreamManagement services');
+    for (const s of camSvcs) {
+        assert.equal(Boolean(s.primary), false, 'CameraRTPStreamManagement must not be marked primary=true');
+        const setupChar = s.characteristics.find((c) => normType(c.type) === '118');
+        assert.equal(setupChar.value, '', 'SetupEndpoints initial value in /accessories must be empty');
+        const audioCfgChar = s.characteristics.find((c) => normType(c.type) === '115');
+        const audioTop = tlvMap(Buffer.from(audioCfgChar.value, 'base64'));
+        const codecCfg = tlvMap(audioTop.get(0x01));
+        assert.equal(codecCfg.get(0x01).length, 1, 'AudioCodecType TLV must be 1 byte (HAP-NodeJS/Aqara G3)');
+        assert.equal(codecCfg.get(0x01)[0], 3, 'AudioCodecType must be Opus (3)');
+        // Verify both 16 kHz (0x01) and 24 kHz (0x02) sample rates are advertised
+        const paramsBuf = codecCfg.get(0x02);
+        const srs = [];
+        for (let off = 0; off < paramsBuf.length;) {
+            const t = paramsBuf[off], l = paramsBuf[off + 1];
+            if (t === 0x03 && l === 1) srs.push(paramsBuf[off + 2]);
+            off += 2 + l;
+        }
+        assert.deepEqual(srs, [1, 2], `Expected [16kHz, 24kHz] sample rates [1, 2], got ${JSON.stringify(srs)}`);
+    }
     assert(micSvc, 'Expected Microphone (0x112) service');
     assert(spkSvc, 'Expected Speaker (0x113) service for Apple Home Talk button');
 
     const iidOf = (svc, hex) => svc.characteristics.find((c) => normType(c.type) === hex.toUpperCase()).iid;
+    const micMuteIid = iidOf(micSvc, '11A');
+    const micVolIid = iidOf(micSvc, '119');
     const spkMuteIid = iidOf(spkSvc, '11A');
     const spkVolIid = iidOf(spkSvc, '119');
-    const initVals = (await client.getCharacteristics([`1.${spkMuteIid}`, `1.${spkVolIid}`])).characteristics;
-    assert.equal(Boolean(initVals[0].value), false, 'Speaker.Mute must default to false');
-    assert.equal(Number(initVals[1].value), 100, 'Speaker.Volume must default to 100');
-    console.log('Speaker (0x113) service + Mute (false) + Volume (100) verified in /accessories');
+    const initVals = (await client.getCharacteristics([`1.${micMuteIid}`, `1.${micVolIid}`, `1.${spkMuteIid}`, `1.${spkVolIid}`])).characteristics;
+    assert.equal(Boolean(initVals[0].value), false, 'Microphone.Mute must default to false');
+    assert.equal(Number(initVals[1].value), 100, 'Microphone.Volume must default to 100');
+    assert.equal(Boolean(initVals[2].value), false, 'Speaker.Mute must default to false');
+    assert.equal(Number(initVals[3].value), 100, 'Speaker.Volume must default to 100');
+    console.log('HAP /accessories verified (ascending IIDs, primary=false, 1B Opus 16+24kHz, empty SetupEndpoints, Mic+Speaker Mute/Volume)');
 
     // 2. Round 1: AES-128-CM-HMAC-SHA1-80, 20ms Opus frames + Mute + Volume + Forged SRTP + Exclusivity
     const s0 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20);
@@ -695,15 +734,15 @@ async function test() {
     assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after Round 1');
     console.log(`Speaker.Mute suppression/resume + simultaneous 2-way media verified (V:${c0.vPkts}, Mic:${c0.aPkts})`);
 
-    // 3. Round 2: AES-256-CM-HMAC-SHA1-80 with 60ms RFC 6716 code-3 multi-frame Opus packets (LTE/remote Home Hub mode)
+    // 3. Round 2: AES-256-CM-HMAC-SHA1-80 with 24 kHz negotiated mic + 60ms RFC 6716 code-3 multi-frame Opus talkback
     const before60 = mock.stats.speakerFrames.length;
-    const s2 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 1, 60);
+    const s2 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 1, 60, 2);
     await delay(350);
-    let seq2 = 100, ts2 = 9600;
+    let seq2 = 100, ts2 = 14400;
     for (let i = 0; i < 6; i++) {
         const f60 = packOpus60ms(opusFrames[3 * i], opusFrames[3 * i + 1], opusFrames[3 * i + 2]);
         const pkt = srtpProtect(s2.ctrlAKeys, 110, seq2++, ts2, 0x99990003, f60);
-        ts2 = (ts2 + 960) >>> 0;
+        ts2 = (ts2 + 1440) >>> 0;
         s2.aSock.send(pkt, s2.accAudioPort, ip);
         await delay(25);
     }
@@ -718,12 +757,14 @@ async function test() {
     }
     assert(goertzelMag(samples60, 8000, 440) > goertzelMag(samples60, 8000, 1200) * 5,
         'Expected clean 440 Hz tone from AES-256 60ms code-3 Opus talkback');
+    const c2 = s2.counts();
+    assert(c2.aPkts >= 5, `Expected >=5 24kHz 60ms mic SRTP packets (tick=1440), got ${c2.aPkts}`);
     await s2.stop();
     await delay(300);
     assert.equal(mock.stats.activeSockets, 0, 'RTSP socket did not close after Round 2');
     assert.equal(mock.stats.invalidSpeakerFrames, 0, 'Zero invalid interleaved frames expected');
     assert.equal(mock.stats.teardowns, 2, 'Expected TEARDOWN on both sessions');
-    console.log(`AES-256 60ms multi-frame Opus talkback passed (${frames60.length} PCMU frames, RMS=${rms(samples60).toFixed(0)})`);
+    console.log(`AES-256 24kHz mic (A:${c2.aPkts}) + 60ms multi-frame Opus talkback passed (${frames60.length} PCMU frames, RMS=${rms(samples60).toFixed(0)})`);
 
     await client.close();
     proc.kill('SIGTERM');

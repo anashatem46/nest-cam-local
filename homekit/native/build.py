@@ -328,7 +328,7 @@ if not only_light:
         '#include "App.h"': '#include "App.h"\n#include "native.h"',
         'kHAPNetworkPort_Any': '51930',
         'kHAPIPSessionStorage_DefaultNumElements': '8',
-        'kAttributeCount': '40',
+        'kAttributeCount': '41',
         '    InitializePlatform();': '''    native_open(argc, argv);
     InitializePlatform();
     native_setup(&platform.keyValueStore);''',

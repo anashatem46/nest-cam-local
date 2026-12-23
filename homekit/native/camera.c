@@ -45,13 +45,14 @@
 
 #define kIID_Microphone                     ((uint64_t)0x0050)
 #define kIID_Microphone_Mute                ((uint64_t)0x0051)
+#define kIID_Microphone_Volume              ((uint64_t)0x0052)
 
-#define kIID_MotionSensor                   ((uint64_t)0x0060)
-#define kIID_MotionSensor_Detected          ((uint64_t)0x0061)
+#define kIID_Speaker                        ((uint64_t)0x0060)
+#define kIID_Speaker_Mute                   ((uint64_t)0x0061)
+#define kIID_Speaker_Volume                 ((uint64_t)0x0062)
 
-#define kIID_Speaker                        ((uint64_t)0x0070)
-#define kIID_Speaker_Mute                   ((uint64_t)0x0071)
-#define kIID_Speaker_Volume                 ((uint64_t)0x0072)
+#define kIID_MotionSensor                   ((uint64_t)0x0070)
+#define kIID_MotionSensor_Detected          ((uint64_t)0x0071)
 
 // Camera characteristic UUIDs defined in ADK HAPCharacteristicTypes.c (omitted from public header).
 extern const HAPUUID kHAPCharacteristicType_SupportedVideoStreamConfiguration;
@@ -78,7 +79,7 @@ extern const HAPUUID kHAPCharacteristicType_Active;
 #define kHAPCharacteristicDebugDescription_Active "active"
 #endif
 
-// Reused core services from ADK DB.c (17 attributes) + 2*8 camera + 2 mic + 2 motion + 3 speaker = 40.
+// Reused core services from ADK DB.c (17 attributes) + 2*8 camera + 3 mic + 3 speaker + 2 motion = 41.
 extern const HAPService accessoryInformationService;
 extern const HAPService hapProtocolInformationService;
 extern const HAPService pairingService;
@@ -93,6 +94,7 @@ static const HAPTLV8Characteristic camera1StreamingStatusChar;
 static const HAPUInt8Characteristic camera0ActiveChar;
 static const HAPUInt8Characteristic camera1ActiveChar;
 static const HAPBoolCharacteristic microphoneMuteChar;
+static const HAPUInt8Characteristic microphoneVolumeChar;
 static const HAPBoolCharacteristic speakerMuteChar;
 static const HAPUInt8Characteristic speakerVolumeChar;
 static const HAPBoolCharacteristic motionDetectedChar;
@@ -203,6 +205,7 @@ typedef struct {
     uint32_t local_audio_ssrc;
     uint8_t audio_pt;
     uint8_t audio_ptime; // 20 or 60 ms
+    uint32_t audio_sample_rate; // 16000 or 24000 Hz
     uint16_t audio_seq;
     uint32_t audio_ts;
     uint32_t pkt_count;
@@ -223,6 +226,11 @@ typedef struct {
     HAPTime last_talk_ms;
     int16_t talk_pcm8[TALK_FRAME_SAMPLES];
     size_t talk_pcm8_len;
+    uint32_t talk_rx_pkts;
+    uint32_t talk_auth_err;
+    uint32_t talk_dec_err;
+    uint32_t talk_tx_ok;
+    uint32_t talk_tx_drop;
     bool suspended;
 } cam_transport_t;
 
@@ -231,6 +239,7 @@ static struct {
     HAPPlatformKeyValueStoreRef kv;
     bool active[2];
     bool mic_mute;
+    uint8_t mic_volume;
     bool speaker_mute;
     uint8_t speaker_volume;
     bool motion_detected;
@@ -250,6 +259,7 @@ static struct {
     size_t nal_cursor;
     size_t opus_cursor;
     OpusEncoder *opus_enc;
+    uint32_t opus_enc_rate;
     OpusDecoder *opus_dec;
     int16_t pcm8_buf[160];
     size_t pcm8_len;
@@ -333,10 +343,48 @@ static bool init_srtp_ctx(srtp_t *ctx, srtp_ssrc_type_t dir, const srtp_params_t
     return st == srtp_err_status_ok;
 }
 
+static void log_talkback_stats(cam_transport_t *t, const char *reason) {
+    if (!t)
+        return;
+    if (t->talk_rx_pkts || t->talk_auth_err || t->talk_dec_err || t->talk_tx_ok || t->talk_tx_drop) {
+        fprintf(stderr, "[hap] talkback(%s): rx=%u ok=%u drop=%u auth_err=%u dec_err=%u\n",
+                reason, t->talk_rx_pkts, t->talk_tx_ok, t->talk_tx_drop,
+                t->talk_auth_err, t->talk_dec_err);
+        t->talk_rx_pkts = 0;
+        t->talk_auth_err = 0;
+        t->talk_dec_err = 0;
+        t->talk_tx_ok = 0;
+        t->talk_tx_drop = 0;
+    }
+}
+
+static bool ensure_opus_encoder(uint32_t rate) {
+    if (rate != 16000 && rate != 24000)
+        rate = 16000;
+    if (cam.opus_enc && cam.opus_enc_rate == rate)
+        return true;
+    int oerr = 0;
+    OpusEncoder *enc = opus_encoder_create((opus_int32)rate, 1, OPUS_APPLICATION_VOIP, &oerr);
+    if (!enc || oerr != OPUS_OK)
+        return false;
+    opus_encoder_ctl(enc, OPUS_SET_BITRATE(24000));
+    opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(2));
+    opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    opus_encoder_ctl(enc, OPUS_SET_VBR(1));
+    if (rate == 24000)
+        opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+    if (cam.opus_enc)
+        opus_encoder_destroy(cam.opus_enc);
+    cam.opus_enc = enc;
+    cam.opus_enc_rate = rate;
+    return true;
+}
+
 static void release_transport(void *arg) {
     cam_transport_t *t = (cam_transport_t *)arg;
     if (!t || !t->in_use)
         return;
+    log_talkback_stats(t, "release");
     int svc_idx = t->svc_idx;
     if (t->video_handle) {
         HAPPlatformFileHandleDeregister(t->video_handle);
@@ -429,8 +477,9 @@ static void send_audio_opus_frame(cam_transport_t *t, const uint8_t *frame, size
     uint8_t pkt[12 + 640 + AUTH_SPACE];
     size_t pay_len = 0;
 
+    uint32_t frame_ticks = (t->audio_sample_rate == 24000) ? 480u : 320u;
     if (t->audio_ptime == 60) {
-        // Pack 3 x 20ms Opus frames into one RFC 6716 code-3 VBR packet (60ms = 960 ticks @ 16kHz)
+        // Pack 3 x 20ms Opus frames into one RFC 6716 code-3 VBR packet (60ms = 960@16kHz / 1440@24kHz)
         size_t body = len - 1;
         if (body >= 252 || t->audio_pack_len + body > sizeof t->audio_pack_buf) {
             t->audio_pack_cnt = 0;
@@ -453,13 +502,13 @@ static void send_audio_opus_frame(cam_transport_t *t, const uint8_t *frame, size
         pay_len = 4 + t->audio_pack_len;
         t->audio_pack_cnt = 0;
         t->audio_pack_len = 0;
-        t->audio_ts += 960;
+        t->audio_ts += frame_ticks * 3u;
     } else {
         if (len > 640)
             return;
         memcpy(pkt + 12, frame, len);
         pay_len = len;
-        t->audio_ts += 320; // 20ms @ 16 kHz (HAP RFC 3550 sample-rate timestamp)
+        t->audio_ts += frame_ticks; // 20ms @ negotiated sample rate (320@16kHz, 480@24kHz)
     }
 
     pkt[0] = 0x80;
@@ -532,8 +581,10 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
         if (n < 22)
             continue;
         int len = (int)n;
-        if (srtp_unprotect(t->audio_rx_ctx, buf, &len) != srtp_err_status_ok)
+        if (srtp_unprotect(t->audio_rx_ctx, buf, &len) != srtp_err_status_ok) {
+            t->talk_auth_err++;
             continue;
+        }
         if ((buf[1] & 0x7f) != t->audio_pt)
             continue;
         size_t off = 12 + (size_t)(buf[0] & 0x0f) * 4;
@@ -570,6 +621,7 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
                 if (other != t->slot && other->playing && other->speaker && other->transport) {
                     cam_transport_t *ot = (cam_transport_t *)other->transport;
                     if (now >= ot->last_talk_ms + 1000) {
+                        log_talkback_stats(ot, "idle");
                         (void)talk(&cam.pool, other->owner, other->id, false);
                         ot->talk.start = true;
                         ot->talk_pcm8_len = 0;
@@ -585,12 +637,15 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
             opus_decoder_ctl(cam.opus_dec, OPUS_RESET_STATE);
         }
         t->last_talk_ms = now;
+        t->talk_rx_pkts++;
 
         int16_t pcm8[960];
         opus_int32 decoded = opus_decode(cam.opus_dec, buf + off, (opus_int32)(rtp_end - off),
                                          pcm8, 960, 0);
-        if (decoded <= 0)
+        if (decoded <= 0) {
+            t->talk_dec_err++;
             continue;
+        }
         uint8_t ch = rtsp_client_speaker_channel();
         for (opus_int32 k = 0; k < decoded; ++k) {
             int16_t s = pcm8[k];
@@ -605,8 +660,12 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
                 for (size_t j = 0; j < TALK_FRAME_SAMPLES; ++j)
                     pcmu[j] = pcm16_to_ulaw(t->talk_pcm8[j]);
                 t->talk_pcm8_len = 0;
-                (void)talk_rtp_send(&t->talk, t->slot, t->slot->owner, now, ch,
-                                    pcmu, sizeof pcmu, rtsp_talk_sink, NULL);
+                if (talk_rtp_send(&t->talk, t->slot, t->slot->owner, now, ch,
+                                  pcmu, sizeof pcmu, rtsp_talk_sink, NULL)) {
+                    t->talk_tx_ok++;
+                } else {
+                    t->talk_tx_drop++;
+                }
             }
         }
     }
@@ -815,22 +874,43 @@ static void on_rtsp_audio_rtp(const uint8_t *rtp, size_t len, void *ctx) {
     HAPTime now = HAPPlatformClockGetCurrent();
 
     for (size_t k = 0; k < n; ++k) {
-        cam.pcm8_buf[cam.pcm8_len++] = ulaw_to_pcm16(src[k]);
+        int16_t sample = ulaw_to_pcm16(src[k]);
+        if (cam.mic_volume == 0)
+            sample = 0;
+        else if (cam.mic_volume < 100)
+            sample = (int16_t)(((int32_t)sample * (int32_t)cam.mic_volume) / 100);
+        cam.pcm8_buf[cam.pcm8_len++] = sample;
         if (cam.pcm8_len == 160) {
-            // Linear 2x upsample (8 kHz -> 16 kHz, 160 -> 320 samples = 20 ms)
-            int16_t pcm16k[320];
-            int16_t prev = cam.pcm8_prev;
-            for (size_t j = 0; j < 160; ++j) {
-                int16_t cur = cam.pcm8_buf[j];
-                pcm16k[2 * j] = (int16_t)(((int32_t)prev + (int32_t)cur) >> 1);
-                pcm16k[2 * j + 1] = cur;
-                prev = cur;
-            }
-            cam.pcm8_prev = prev;
-            cam.pcm8_len = 0;
-
             uint8_t opus_pkt[250];
-            opus_int32 encoded = opus_encode(cam.opus_enc, pcm16k, 320, opus_pkt, (opus_int32)sizeof opus_pkt);
+            opus_int32 encoded = 0;
+            if (cam.opus_enc_rate == 24000) {
+                // Linear 3x upsample (8 kHz -> 24 kHz, 160 -> 480 samples = 20 ms)
+                int16_t pcm24k[480];
+                int16_t prev = cam.pcm8_prev;
+                for (size_t j = 0; j < 160; ++j) {
+                    int16_t cur = cam.pcm8_buf[j];
+                    pcm24k[3 * j] = (int16_t)(((int32_t)prev * 2 + (int32_t)cur) / 3);
+                    pcm24k[3 * j + 1] = (int16_t)(((int32_t)prev + (int32_t)cur * 2) / 3);
+                    pcm24k[3 * j + 2] = cur;
+                    prev = cur;
+                }
+                cam.pcm8_prev = prev;
+                cam.pcm8_len = 0;
+                encoded = opus_encode(cam.opus_enc, pcm24k, 480, opus_pkt, (opus_int32)sizeof opus_pkt);
+            } else {
+                // Linear 2x upsample (8 kHz -> 16 kHz, 160 -> 320 samples = 20 ms)
+                int16_t pcm16k[320];
+                int16_t prev = cam.pcm8_prev;
+                for (size_t j = 0; j < 160; ++j) {
+                    int16_t cur = cam.pcm8_buf[j];
+                    pcm16k[2 * j] = (int16_t)(((int32_t)prev + (int32_t)cur) >> 1);
+                    pcm16k[2 * j + 1] = cur;
+                    prev = cur;
+                }
+                cam.pcm8_prev = prev;
+                cam.pcm8_len = 0;
+                encoded = opus_encode(cam.opus_enc, pcm16k, 320, opus_pkt, (opus_int32)sizeof opus_pkt);
+            }
             if (encoded >= 2 && !cam.mic_mute) {
                 for (int i = 0; i < 2; ++i) {
                     stream_slot *s = &cam.pool.slots[i];
@@ -921,6 +1001,7 @@ static void sweep_tick(HAPPlatformTimerRef timer, void *ctx) {
         if (s->playing && s->speaker && s->transport) {
             cam_transport_t *t = (cam_transport_t *)s->transport;
             if (now >= t->last_talk_ms + 1000) {
+                log_talkback_stats(t, "idle");
                 (void)talk(&cam.pool, s->owner, s->id, false);
                 t->talk.start = true;
                 t->talk_pcm8_len = 0;
@@ -1102,12 +1183,15 @@ static HAPError handle_supported_audio_read(HAPAccessoryServerRef *server,
     (void)server;
     (void)req;
     (void)ctx;
+    // Matches HAP-NodeJS / Scrypted / Aqara G3: 1-byte CodecType (Opus = 0x03), 16 kHz & 24 kHz VBR.
     uint8_t params_buf[32];
     HAPTLVWriterRef pw;
     HAPTLVWriterCreate(&pw, params_buf, sizeof params_buf);
     HAPError err = append_u8(&pw, 0x01, 0x01); // 1 channel
     if (!err) err = append_u8(&pw, 0x02, 0x00); // Variable bitrate
-    if (!err) err = append_u8(&pw, 0x03, 0x01); // 16 kHz (matches HAP/Opus 320/960 RTP tick pacing)
+    if (!err) err = append_u8(&pw, 0x03, 0x01); // 16 kHz
+    if (!err) err = append_sep(&pw);
+    if (!err) err = append_u8(&pw, 0x03, 0x02); // 24 kHz
     if (err) return err;
     void *pbytes = NULL;
     size_t plen = 0;
@@ -1116,7 +1200,7 @@ static HAPError handle_supported_audio_read(HAPAccessoryServerRef *server,
     uint8_t cfg_buf[64];
     HAPTLVWriterRef cw;
     HAPTLVWriterCreate(&cw, cfg_buf, sizeof cfg_buf);
-    err = append_u16(&cw, 0x01, 0x0003); // Opus
+    err = append_u8(&cw, 0x01, 0x03); // Opus (1-byte TLV matching HAP-NodeJS, Scrypted, go2rtc, Aqara G3)
     if (!err) err = append_tlv(&cw, 0x02, pbytes, plen);
     if (err) return err;
     void *cbytes = NULL;
@@ -1338,7 +1422,10 @@ static HAPError handle_setup_endpoints_read(HAPAccessoryServerRef *server,
     pending_setup_t *p = &cam.pending[svc_idx];
     uint64_t owner = owner_for_session(req->session);
 
-    if (!p->valid || p->owner != owner) {
+    if (!p->valid) {
+        return kHAPError_None; // Empty TLV "" in GET /accessories before SetupEndpoints write
+    }
+    if (p->owner != owner) {
         return append_u8(w, 0x02, 2); // Status = Error
     }
     HAPError err = kHAPError_None;
@@ -1410,7 +1497,8 @@ static void parse_selected_video_rtp(const uint8_t *bytes, size_t len,
 }
 
 static void parse_selected_audio_rtp(const uint8_t *bytes, size_t len,
-                                     uint8_t *pt, uint8_t *ptime, uint32_t *rtcp_ms) {
+                                     uint8_t *pt, uint8_t *ptime, uint32_t *sample_rate,
+                                     uint32_t *rtcp_ms) {
     HAPTLVReaderRef r;
     HAPTLVReaderCreate(&r, (void *)bytes, len);
     for (;;) {
@@ -1426,7 +1514,13 @@ static void parse_selected_audio_rtp(const uint8_t *bytes, size_t len,
                 HAPTLV ct;
                 if (HAPTLVReaderGetNext(&cr, &cf, &ct) != kHAPError_None || !cf)
                     break;
-                if (ct.type == 0x04 && ct.value.numBytes == 1) {
+                if (ct.type == 0x03 && ct.value.numBytes == 1) {
+                    uint8_t sr = ((const uint8_t *)ct.value.bytes)[0];
+                    if (sr == 1)
+                        *sample_rate = 16000;
+                    else if (sr == 2)
+                        *sample_rate = 24000;
+                } else if (ct.type == 0x04 && ct.value.numBytes == 1) {
                     uint8_t v = ((const uint8_t *)ct.value.bytes)[0];
                     if (v == 20 || v == 60)
                         *ptime = v;
@@ -1498,6 +1592,7 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
     uint32_t rtcp_ms = 500;
     uint8_t audio_pt = 110;
     uint8_t audio_ptime = 20;
+    uint32_t audio_sample_rate = 16000;
     uint32_t audio_rtcp_ms = 5000;
 
     // Save raw TLVs for subsequent reads if needed
@@ -1536,7 +1631,7 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
                                      &video_pt, &video_mtu, &rtcp_ms);
         } else if (tlv.type == 0x03) { // Selected Audio Parameters
             parse_selected_audio_rtp((const uint8_t *)tlv.value.bytes, tlv.value.numBytes,
-                                     &audio_pt, &audio_ptime, &audio_rtcp_ms);
+                                     &audio_pt, &audio_ptime, &audio_sample_rate, &audio_rtcp_ms);
         }
     }
 
@@ -1587,7 +1682,14 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
         t->local_audio_ssrc = p->acc_audio_ssrc;
         t->audio_pt = audio_pt;
         t->audio_ptime = audio_ptime;
+        t->audio_sample_rate = audio_sample_rate;
         t->audio_seq = 1;
+        if (rtsp_client_enabled()) {
+            (void)ensure_opus_encoder(audio_sample_rate);
+        }
+        fprintf(stderr, "[hap] stream start: svc=%d vpt=%u mtu=%u apt=%u sr=%u ptime=%u\n",
+                svc_idx, (unsigned)video_pt, (unsigned)video_mtu, (unsigned)audio_pt,
+                (unsigned)audio_sample_rate, (unsigned)audio_ptime);
         t->talk.ssrc = random_nonzero_u32();
         t->talk.sequence = (uint16_t)random_nonzero_u32();
         t->talk.timestamp = random_nonzero_u32();
@@ -1715,6 +1817,29 @@ static HAPError handle_mic_mute_write(HAPAccessoryServerRef *server,
     return kHAPError_None;
 }
 
+static HAPError handle_mic_volume_read(HAPAccessoryServerRef *server,
+                                       const HAPUInt8CharacteristicReadRequest *req,
+                                       uint8_t *value, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    *value = cam.mic_volume;
+    return kHAPError_None;
+}
+
+static HAPError handle_mic_volume_write(HAPAccessoryServerRef *server,
+                                        const HAPUInt8CharacteristicWriteRequest *req,
+                                        uint8_t value, void *ctx) {
+    (void)ctx;
+    if (value > 100)
+        value = 100;
+    if (cam.mic_volume != value) {
+        cam.mic_volume = value;
+        HAPAccessoryServerRaiseEvent(server, req->characteristic, req->service, req->accessory);
+    }
+    return kHAPError_None;
+}
+
 static HAPError handle_speaker_mute_read(HAPAccessoryServerRef *server,
                                          const HAPBoolCharacteristicReadRequest *req,
                                          bool *value, void *ctx) {
@@ -1731,12 +1856,14 @@ static HAPError handle_speaker_mute_write(HAPAccessoryServerRef *server,
     (void)ctx;
     if (cam.speaker_mute != value) {
         cam.speaker_mute = value;
+        fprintf(stderr, "[hap] speaker mute=%d vol=%u\n", cam.speaker_mute ? 1 : 0, (unsigned)cam.speaker_volume);
         if (value) {
             for (int i = 0; i < 2; ++i) {
                 stream_slot *s = &cam.pool.slots[i];
                 if (s->playing && s->speaker)
                     (void)talk(&cam.pool, s->owner, s->id, false);
                 if (cam.transports[i].in_use) {
+                    log_talkback_stats(&cam.transports[i], "mute");
                     cam.transports[i].talk.start = true;
                     cam.transports[i].talk_pcm8_len = 0;
                 }
@@ -1765,6 +1892,7 @@ static HAPError handle_speaker_volume_write(HAPAccessoryServerRef *server,
         value = 100;
     if (cam.speaker_volume != value) {
         cam.speaker_volume = value;
+        fprintf(stderr, "[hap] speaker mute=%d vol=%u\n", cam.speaker_mute ? 1 : 0, (unsigned)cam.speaker_volume);
         HAPAccessoryServerRaiseEvent(server, req->characteristic, req->service, req->accessory);
     }
     return kHAPError_None;
@@ -1844,7 +1972,7 @@ static const HAPService cameraRTPService##N = { \
     .iid = BASE_IID, \
     .serviceType = &kHAPServiceType_CameraRTPStreamManagement, \
     .debugDescription = kHAPServiceDebugDescription_CameraRTPStreamManagement, \
-    .properties = { .primaryService = (N == 0) }, \
+    .properties = { .primaryService = false }, \
     .characteristics = (const HAPCharacteristic *const[]) { \
         &camera##N##SupportedVideoChar, \
         &camera##N##SupportedAudioChar, \
@@ -1869,11 +1997,22 @@ static const HAPBoolCharacteristic microphoneMuteChar = {
     .callbacks = { .handleRead = handle_mic_mute_read, .handleWrite = handle_mic_mute_write }
 };
 
+static const HAPUInt8Characteristic microphoneVolumeChar = {
+    .format = kHAPCharacteristicFormat_UInt8,
+    .iid = kIID_Microphone_Volume,
+    .characteristicType = &kHAPCharacteristicType_Volume,
+    .debugDescription = kHAPCharacteristicDebugDescription_Volume,
+    .properties = { .readable = true, .writable = true, .supportsEventNotification = true },
+    .units = kHAPCharacteristicUnits_Percentage,
+    .constraints = { .minimumValue = 0, .maximumValue = 100, .stepValue = 1 },
+    .callbacks = { .handleRead = handle_mic_volume_read, .handleWrite = handle_mic_volume_write }
+};
+
 static const HAPService microphoneService = {
     .iid = kIID_Microphone,
     .serviceType = &kHAPServiceType_Microphone,
     .debugDescription = kHAPServiceDebugDescription_Microphone,
-    .characteristics = (const HAPCharacteristic *const[]) { &microphoneMuteChar, NULL }
+    .characteristics = (const HAPCharacteristic *const[]) { &microphoneMuteChar, &microphoneVolumeChar, NULL }
 };
 
 static const HAPBoolCharacteristic speakerMuteChar = {
@@ -2003,6 +2142,7 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
     cam.kv = keyValueStore;
     cam.active[0] = true;
     cam.active[1] = true;
+    cam.mic_volume = 100;
     cam.speaker_mute = false;
     cam.speaker_volume = 100;
     for (int i = 0; i < 2; ++i) {
@@ -2022,18 +2162,12 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
             fputs("Native HAP camera stopped: invalid or unsafe RTSP/snapshot config\n", stderr);
             exit(1);
         }
-        int oerr = 0;
-        cam.opus_enc = opus_encoder_create(16000, 1, OPUS_APPLICATION_VOIP, &oerr);
-        if (!cam.opus_enc || oerr != OPUS_OK) {
+        if (!ensure_opus_encoder(16000)) {
             fputs("Native HAP camera stopped: opus_encoder_create failed\n", stderr);
             exit(1);
         }
-        opus_encoder_ctl(cam.opus_enc, OPUS_SET_BITRATE(24000));
-        opus_encoder_ctl(cam.opus_enc, OPUS_SET_COMPLEXITY(2));
-        opus_encoder_ctl(cam.opus_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
-        opus_encoder_ctl(cam.opus_enc, OPUS_SET_VBR(1));
 
-        oerr = 0;
+        int oerr = 0;
         cam.opus_dec = opus_decoder_create(8000, 1, &oerr);
         if (!cam.opus_dec || oerr != OPUS_OK) {
             fputs("Native HAP camera stopped: opus_decoder_create failed\n", stderr);
