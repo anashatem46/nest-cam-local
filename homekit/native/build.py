@@ -1,14 +1,19 @@
-"""Build the IP-only ADK sample with the A0005 platform adapters."""
+"""Build the IP-only ADK light (nest-hap) and camera (nest-hap-cam) binaries."""
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shutil
 import subprocess as sp
 import sys
 
 src = Path(__file__).resolve().parent
+media = src.parent / 'media'
 root = src.parent / 'build/native'
 root.mkdir(parents=True, exist_ok=True)
-arm = sys.argv[1:] == ['arm']
+args = set(sys.argv[1:])
+arm = 'arm' in args
+only_light = 'light' in args
+only_cam = 'cam' in args
 out = root / ('arm' if arm else 'intel')
 out.mkdir(exist_ok=True)
 
@@ -31,77 +36,309 @@ adk = dependency('adk', 'apple/HomeKitADK/tar.gz/refs/heads/master',
 tls = dependency('tls', 'Mbed-TLS/mbedtls/tar.gz/refs/tags/v2.28.10',
                  '0f2e0525903a89ae1d39ce439d858be66933bda54c5b6102b72a29ed8fe7c088',
                  'mbedtls-2.28.10')
+srtp = dependency('srtp', 'cisco/libsrtp/tar.gz/refs/tags/v2.6.0',
+                  'bf641aa654861be10570bfc137d1441283822418e9757dc71ebb69a6cf84ea6b',
+                  'libsrtp-2.6.0')
 pal = adk / 'PAL/POSIX'
 app = adk / 'Applications/Lightbulb'
 
 
-def adapt(path, changes):
+def write_if_changed(dest, text):
+    if not dest.exists() or dest.read_text() != text:
+        dest.write_text(text)
+    return dest
+
+
+def adapt(path, changes, dest_name=None):
     data = path.read_text()
     for before, after in changes.items():
         assert before in data, before
         data = data.replace(before, after)
-    dest = out / path.name
-    if not dest.exists() or dest.read_text() != data:
-        dest.write_text(data)
-    return dest
+    return write_if_changed(out / (dest_name or path.name), data)
 
 
-# No Bonjour daemon, IPv6 or wildcard listener required.
+def find_ffmpeg():
+    cand = Path.home() / 'nest-cam-local-main/workspace/nest-live-tools.NWEZpK/org/bytedeco/ffmpeg/macosx-x86_64/ffmpeg'
+    if cand.exists():
+        return str(cand)
+    found = shutil.which('ffmpeg')
+    if found:
+        return found
+    sys.exit('ffmpeg not found for synthetic camera fixture generation')
+
+
+def generate_cam_fixtures():
+    header = root / 'cam_fixtures.h'
+    h264_path = root / 'fixture_640x360.h264'
+    jpg_path = root / 'fixture_640x360.jpg'
+    if not h264_path.exists() or not jpg_path.exists():
+        ff = find_ffmpeg()
+        sp.run([ff, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+                '-i', 'testsrc2=size=640x360:rate=30:duration=1',
+                '-c:v', 'libopenh264', '-profile:v', 'constrained_baseline',
+                '-pix_fmt', 'yuv420p', '-g', '30', '-b:v', '240k',
+                '-f', 'h264', '-y', str(h264_path)], check=True)
+        sp.run([ff, '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+                '-i', 'testsrc2=size=640x360:rate=1:duration=1',
+                '-frames:v', '1', '-q:v', '8',
+                '-f', 'image2', '-y', str(jpg_path)], check=True)
+    if header.exists() and header.stat().st_mtime >= max(
+            h264_path.stat().st_mtime, jpg_path.stat().st_mtime, (src / 'build.py').stat().st_mtime):
+        return header
+
+    raw = h264_path.read_bytes()
+    nals = []
+    i, n = 0, len(raw)
+    while i < n:
+        if raw[i:i+4] == b'\x00\x00\x00\x01':
+            sc = 4
+        elif raw[i:i+3] == b'\x00\x00\x01':
+            sc = 3
+        else:
+            i += 1
+            continue
+        start = i + sc
+        j = start
+        while j < n and raw[j:j+4] != b'\x00\x00\x00\x01' and raw[j:j+3] != b'\x00\x00\x01':
+            j += 1
+        nals.append(raw[start:j])
+        i = j
+
+    packed = bytearray()
+    entries = []
+    au_count = 0
+    for nal in nals:
+        kind = nal[0] & 31
+        is_last = 1 if kind in (1, 5) else 0
+        if is_last:
+            au_count += 1
+        entries.append((len(packed), len(nal), is_last))
+        packed.extend(nal)
+
+    jpg = jpg_path.read_bytes()
+    assert jpg[:2] == b'\xff\xd8' and jpg[-2:] == b'\xff\xd9', 'Invalid JPEG fixture'
+
+    def fmt_bytes(b):
+        lines = []
+        for k in range(0, len(b), 16):
+            lines.append('    ' + ','.join(str(x) for x in b[k:k+16]) + ',')
+        return '\n'.join(lines)
+
+    text = [
+        '#pragma once',
+        '#include <stdint.h>',
+        f'#define CAM_JPEG_LEN {len(jpg)}u',
+        f'#define CAM_H264_NAL_COUNT {len(entries)}u',
+        f'#define CAM_H264_AU_COUNT {au_count}u',
+        'typedef struct { uint32_t offset; uint32_t length; uint8_t is_last_in_au; } cam_nal_t;',
+        'static const uint8_t cam_jpeg_data[] = {',
+        fmt_bytes(jpg),
+        '};',
+        'static const uint8_t cam_h264_data[] = {',
+        fmt_bytes(packed),
+        '};',
+        'static const cam_nal_t cam_h264_nals[] = {',
+        *[f'    {{{off}u, {ln}u, {last}u}},' for off, ln, last in entries],
+        '};',
+        '',
+    ]
+    return write_if_changed(header, '\n'.join(text))
+
+
+# Generate libsrtp config.h for target architecture (Mbed TLS backend, no GCM).
+write_if_changed(out / 'config.h', f'''#pragma once
+#define PACKAGE_VERSION "2.6.0"
+#define PACKAGE_STRING "libsrtp2 2.6.0"
+#define MBEDTLS 1
+#define {"CPU_RISC" if arm else "CPU_CISC"} 1
+#define SIZEOF_UNSIGNED_LONG {4 if arm else 8}
+#define SIZEOF_UNSIGNED_LONG_LONG 8
+#define HAVE_ARPA_INET_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_NETINET_IN_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_SYS_SOCKET_H 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_UINT8_T 1
+#define HAVE_UINT16_T 1
+#define HAVE_UINT32_T 1
+#define HAVE_UINT64_T 1
+#define HAVE_INT32_T 1
+#define HAVE_INLINE 1
+''')
+
+# Common adapted ADK platform files (no Bonjour daemon, IPv6 or wildcard listener).
 adapt(pal / 'HAPPlatformServiceDiscovery+Init.h', {
     '#include <dns_sd.h>': 'typedef void *DNSServiceRef, *TXTRecordRef;'})
 tcp = adapt(pal / 'HAPPlatformTCPStreamManager.c', {
     '#include <errno.h>': '#include <errno.h>\n#include <arpa/inet.h>\nextern struct in_addr bind_ip;',
     'PF_INET6': 'PF_INET', 'AF_INET6': 'AF_INET', 'sockaddr_in6': 'sockaddr_in',
     'sin6_': 'sin_', 'in6addr_any': 'bind_ip'})
-main = adapt(app / 'Main.c', {
-    '#include "App.h"': '#include "App.h"\n#include "native.h"',
-    'kHAPNetworkPort_Any': '51928',
-    'kHAPIPSessionStorage_DefaultNumElements': '8',
-    '    InitializePlatform();': '''    native_open(argc, argv);
-    InitializePlatform();
-    native_setup(&platform.keyValueStore);''',
-    '    HAPPlatformRunLoopRun();': '''    native_watch(&accessoryServer);
-    HAPPlatformRunLoopRun();'''})
-bulb = adapt(app / 'App.c', {
-    '"Acme Light Bulb"': '"Nest Native Dev"', '"Acme"': '"Native Lab"',
-    '"LightBulb1,1"': '"A0005 Dev"', '"099DB48E9E28"': 'native_serial',
-    '#include "App.h"': '#include "App.h"\n#include "native.h"'})
-units = [tcp, main, bulb, app/'DB.c', adk/'PAL/Crypto/MbedTLS/HAPMbedTLS.c',
-         adk/'PAL/Mock/HAPPlatformMFiHWAuth.c', *src.glob('*.c')]
-for folder in ['HAP', 'PAL', 'External/JSON', 'External/HTTP', 'External/Base64']:
-    units.extend((adk / folder).glob('*.c'))
-setup = adapt(adk/'HAP/HAPPairingPairSetup.c', {
+setup = adapt(adk / 'HAP/HAPPairingPairSetup.c', {
     '#include "HAP+Internal.h"': '#include "HAP+Internal.h"\nextern bool native_enrolling(void);',
     'if (!server->pairSetup.sessionThatIsCurrentlyPairing || HAPAccessoryServerIsPaired(server_))':
     'if (!native_enrolling() || !server->pairSetup.sessionThatIsCurrentlyPairing || HAPAccessoryServerIsPaired(server_))'})
-units[units.index(adk/'HAP/HAPPairingPairSetup.c')] = setup
-units.append(pal / 'HAPPlatform.c')
-for module in (' AccessorySetup AccessorySetupDisplay AccessorySetupNFC '
+
+# Shared ADK + Mbed TLS + native discovery units
+common_units = [tcp, app / 'DB.c', adk / 'PAL/Crypto/MbedTLS/HAPMbedTLS.c',
+                adk / 'PAL/Mock/HAPPlatformMFiHWAuth.c', src / 'discovery.c']
+for folder in ['HAP', 'PAL', 'External/JSON', 'External/HTTP', 'External/Base64']:
+    for p in (adk / folder).glob('*.c'):
+        if p.name in ('HAPPairingPairSetup.c', 'HAPIPAccessoryServer.c'):
+            continue
+        common_units.append(p)
+common_units.append(setup)
+common_units.append(pal / 'HAPPlatform.c')
+for module in ('AccessorySetup AccessorySetupDisplay AccessorySetupNFC '
                'Abort Clock Log MFiTokenAuth RunLoop').split():
-    units.append(pal / ('HAPPlatform' + module + '.c'))
-for module in ('aes bignum chacha20 chachapoly constant_time ecdh ecp ecp_curves '
+    common_units.append(pal / ('HAPPlatform' + module + '.c'))
+for module in ('aes aesni bignum chacha20 chachapoly constant_time ecdh ecp ecp_curves '
                'hkdf md md5 pkcs5 platform_util poly1305 ripemd160 sha1 sha256 sha512 '
                'ctr_drbg hmac_drbg entropy entropy_poll').split():
-    units.append(tls / 'library' / (module + '.c'))
+    common_units.append(tls / 'library' / (module + '.c'))
+
 cc = ([sys.executable, '-m', 'ziglang', 'cc', '-target', 'arm-linux-musleabi',
        '-mcpu=arm1176jz_s', '-mfloat-abi=soft'] if arm else ['clang', '-arch', 'x86_64'])
-flags = ['-Oz', '-ffunction-sections', '-fdata-sections', '-DIP=1',
-         '-DHAP_LOG_LEVEL=0', '-DHAP_ENABLE_DEVELOPMENT_ONLY_CODE=0',
-         '-Wno-nullability-completeness', '-Wno-deprecated-declarations']
-flags += ['-I'+str(d) for d in [out, src, app, pal, adk/'HAP', adk/'PAL',
-          adk/'External/JSON', adk/'External/HTTP', adk/'External/Base64', tls/'include']]
+base_flags = ['-Oz', '-ffunction-sections', '-fdata-sections', '-DIP=1',
+              '-DHAP_LOG_LEVEL=0', '-DHAP_ENABLE_DEVELOPMENT_ONLY_CODE=0',
+              '-Wno-nullability-completeness', '-Wno-deprecated-declarations']
+base_includes = ['-I' + str(d) for d in [
+    out, root, src, media, app, pal, adk / 'HAP', adk / 'PAL',
+    adk / 'External/JSON', adk / 'External/HTTP', adk / 'External/Base64',
+    tls / 'include', srtp / 'include', srtp / 'crypto/include']]
 
 
-def compile_unit(path):
-    obj = out / (path.name + '.o')
-    if not obj.exists() or obj.stat().st_mtime < max(
-            p.stat().st_mtime for p in [path, src/'build.py', src/'native.h']):
-        extra = ['-D_POSIX_C_SOURCE=200809L'] if arm and path.name == 'HAPPlatformLog.c' else []
-        sp.run([*cc, *flags, *extra, '-c', path, '-o', obj], check=True)
+def compile_unit(spec):
+    path, obj_name, extra_flags = spec
+    obj = out / obj_name
+    deps = [path, src / 'build.py', src / 'native.h']
+    if path.name == 'camera.c':
+        deps.append(root / 'cam_fixtures.h')
+    if not obj.exists() or obj.stat().st_mtime < max(p.stat().st_mtime for p in deps):
+        extra = list(extra_flags)
+        if arm and path.name == 'HAPPlatformLog.c':
+            extra.append('-D_POSIX_C_SOURCE=200809L')
+        sp.run([*cc, *base_flags, *base_includes, *extra, '-c', str(path), '-o', str(obj)], check=True)
     return obj
 
 
-with ThreadPoolExecutor(4) as pool:
-    objects = list(pool.map(compile_unit, units))
 link = ['-static', '-Wl,--gc-sections', '-s'] if arm else ['-Wl,-dead_strip']
-sp.run([*cc, *link, *objects, '-lm', '-o', out/'nest-hap'], check=True)
+
+
+def build_target(bin_name, specs):
+    with ThreadPoolExecutor(4) as pool:
+        objects = list(pool.map(compile_unit, specs))
+    sp.run([*cc, *link, *[str(o) for o in objects], '-lm', '-o', str(out / bin_name)], check=True)
+
+
+# 1. Light target (nest-hap) — Milestone 1/2 baseline preserved unchanged
+if not only_cam:
+    main_light = adapt(app / 'Main.c', {
+        '#include "App.h"': '#include "App.h"\n#include "native.h"',
+        'kHAPNetworkPort_Any': '51928',
+        'kHAPIPSessionStorage_DefaultNumElements': '8',
+        '    InitializePlatform();': '''    native_open(argc, argv);
+    InitializePlatform();
+    native_setup(&platform.keyValueStore);''',
+        '    HAPPlatformRunLoopRun();': '''    native_watch(&accessoryServer);
+    HAPPlatformRunLoopRun();'''}, 'Main.c')
+    bulb = adapt(app / 'App.c', {
+        '"Acme Light Bulb"': '"Nest Native Dev"', '"Acme"': '"Native Lab"',
+        '"LightBulb1,1"': '"A0005 Dev"', '"099DB48E9E28"': 'native_serial',
+        '#include "App.h"': '#include "App.h"\n#include "native.h"'}, 'App.c')
+    light_specs = [(p, p.name + '.o', []) for p in common_units] + [
+        (adk / 'HAP/HAPIPAccessoryServer.c', 'HAPIPAccessoryServer.c.o', []),
+        (main_light, 'Main.c.o', []),
+        (bulb, 'App.c.o', []),
+        (src / 'state.c', 'state.c.o', ['-DNATIVE_HAP_PORT=51928']),
+    ]
+    build_target('nest-hap', light_specs)
+
+# 2. Camera target (nest-hap-cam) — Milestone 3 native camera with /resource + libsrtp + relay.c + session.c
+if not only_light:
+    generate_cam_fixtures()
+    main_cam = adapt(app / 'Main.c', {
+        '#include "App.h"': '#include "App.h"\n#include "native.h"',
+        'kHAPNetworkPort_Any': '51930',
+        'kHAPIPSessionStorage_DefaultNumElements': '8',
+        'kAttributeCount': '35',
+        '    InitializePlatform();': '''    native_open(argc, argv);
+    InitializePlatform();
+    native_setup(&platform.keyValueStore);''',
+        '    HAPPlatformRunLoopRun();': '''    native_watch(&accessoryServer);
+    HAPPlatformRunLoopRun();'''}, 'MainCam.c')
+    ip_srv_cam = adapt(adk / 'HAP/HAPIPAccessoryServer.c', {
+        'static void post_resource(HAPIPSessionDescriptor* session HAP_UNUSED) {\n}': '''extern bool native_handle_resource(const char* reqBody, size_t reqLen, char* outBuf, size_t outCap, size_t* outLen);
+static void post_resource(HAPIPSessionDescriptor* session) {
+    if (!session->httpContentLength.isDefined ||
+        session->httpContentLength.value > session->inboundBuffer.position - session->httpReaderPosition) {
+        write_msg(&session->outboundBuffer, kHAPIPAccessoryServerResponse_BadRequest);
+        return;
+    }
+    size_t written = 0;
+    size_t avail = session->outboundBuffer.limit - session->outboundBuffer.position;
+    if (native_handle_resource(
+            &session->inboundBuffer.data[session->httpReaderPosition],
+            session->httpContentLength.value,
+            &session->outboundBuffer.data[session->outboundBuffer.position],
+            avail,
+            &written) && written <= avail) {
+        session->outboundBuffer.position += written;
+    } else {
+        write_msg(&session->outboundBuffer, kHAPIPAccessoryServerResponse_BadRequest);
+    }
+}'''}, 'HAPIPAccessoryServerCam.c')
+    aes_icm_mbedtls = adapt(srtp / 'crypto/cipher/aes_icm_mbedtls.c', {
+        '    case SRTP_AES_ICM_192_KEY_LEN_WSALT:\n'
+        '        (*c)->algorithm = SRTP_AES_ICM_192;\n'
+        '        (*c)->type = &srtp_aes_icm_192;\n'
+        '        icm->key_size = SRTP_AES_192_KEY_LEN;\n'
+        '        break;':
+        '#ifdef GCM\n'
+        '    case SRTP_AES_ICM_192_KEY_LEN_WSALT:\n'
+        '        (*c)->algorithm = SRTP_AES_ICM_192;\n'
+        '        (*c)->type = &srtp_aes_icm_192;\n'
+        '        icm->key_size = SRTP_AES_192_KEY_LEN;\n'
+        '        break;\n'
+        '#endif',
+        'const srtp_cipher_type_t srtp_aes_icm_192 = {':
+        '#ifdef GCM\nconst srtp_cipher_type_t srtp_aes_icm_192 = {',
+        '    &srtp_aes_icm_192_test_case_0,        /* */\n'
+        '    SRTP_AES_ICM_192                      /* */\n'
+        '};':
+        '    &srtp_aes_icm_192_test_case_0,        /* */\n'
+        '    SRTP_AES_ICM_192                      /* */\n'
+        '};\n#endif',
+    }, 'aes_icm_mbedtls.c')
+    srtp_files = [
+        'srtp/srtp.c',
+        'crypto/cipher/cipher.c',
+        'crypto/cipher/cipher_test_cases.c',
+        'crypto/cipher/null_cipher.c',
+        'crypto/hash/auth.c',
+        'crypto/hash/auth_test_cases.c',
+        'crypto/hash/null_auth.c',
+        'crypto/hash/hmac_mbedtls.c',
+        'crypto/kernel/alloc.c',
+        'crypto/kernel/crypto_kernel.c',
+        'crypto/kernel/err.c',
+        'crypto/kernel/key.c',
+        'crypto/math/datatypes.c',
+        'crypto/replay/rdb.c',
+        'crypto/replay/rdbx.c',
+    ]
+    cam_specs = [(p, p.name + '.o', []) for p in common_units] + [
+        (ip_srv_cam, 'HAPIPAccessoryServerCam.c.o', []),
+        (main_cam, 'MainCam.c.o', []),
+        (src / 'state.c', 'state_cam.c.o', ['-DNATIVE_HAP_PORT=51930']),
+        (src / 'camera.c', 'camera.c.o', []),
+        (media / 'relay.c', 'relay.c.o', []),
+        (media / 'session.c', 'session.c.o', []),
+        (aes_icm_mbedtls, 'srtp_aes_icm_mbedtls.c.o',
+         ['-DHAVE_CONFIG_H', '-Wno-unused-function', '-I' + str(srtp / 'crypto/cipher')]),
+        *[(srtp / f, 'srtp_' + Path(f).name + '.o', ['-DHAVE_CONFIG_H', '-Wno-unused-function'])
+          for f in srtp_files],
+    ]
+    build_target('nest-hap-cam', cam_specs)

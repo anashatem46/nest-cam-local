@@ -1,39 +1,46 @@
-# Standalone native pairing lab
+# Standalone native HomeKit targets
 
-This development build exposes a virtual light named Nest Native Dev for Apple Home pairing. It has no hardware or media hooks. The single C process uses the IP server, light database and POSIX event loop from [Apple HomeKit ADK](https://github.com/apple/HomeKitADK), with eight connection slots. The ADK handles SRP Pair Setup, signed Pair Verify, encrypted HAP frames and controller permissions through its Mbed TLS adapter and bundled Ed25519 implementation. Builds verify archive digests and adapt copies under the ignored build directory. The ADK is archived and Mbed TLS 2.28.10 is a legacy dependency. Review maintenance, security and licenses before any deployment.
+This directory builds two single-process C accessories using [Apple HomeKit ADK](https://github.com/apple/HomeKitADK) and Mbed TLS 2.28.10 (with no go2rtc or runtime FFmpeg dependency):
+
+1. `nest-hap` (TCP 51928, category 5): minimal virtual light (`Nest Native Dev`) for pairing and control validation.
+2. `nest-hap-cam` (TCP 51930, category 17): standalone IP camera (`Nest Native Cam`) exposing two `CameraRTPStreamManagement` services, `Microphone`, encrypted `POST /resource` JPEG snapshots, RFC 3711 SRTP/SRTCP via [Cisco libsrtp 2.6.0](https://github.com/cisco/libsrtp) (Mbed TLS backend, AES-128 & AES-256), and a 30 fps synthetic Constrained Baseline H.264 stream routed through `homekit/media/relay.c` and `homekit/media/session.c`.
+
+Builds verify archive digests and generate adapted copies and synthetic H.264/JPEG fixture headers under the ignored `homekit/build/native` directory. The ADK is archived and Mbed TLS 2.28.10 is a legacy dependency. Review maintenance, security and licenses before any deployment.
 
 ## Reproduce on an Intel Mac
 
-From the project root with Python 3.11, Clang and Node 20 available, run
+From the project root with Python 3.11, Clang, Node 20 and FFmpeg (for build-time fixture generation) available, run
 
 ```sh
 cd homekit
 python3.11 native/build.py
 npm install --prefix build/native/controller --ignore-scripts --no-audit --no-fund hap-controller@0.10.2 dns-packet@5.6.1
 NEST_MEASURE=1 node native/test.js
+NEST_MEASURE=1 node native/test-camera.js
 python3.11 -m venv build/native/py
 build/native/py/bin/pip install ziglang==0.13.0
 build/native/py/bin/python native/build.py arm
 python3.11 native/audit-arm.py
 node native/test-lan-mdns.js "$(ipconfig getifaddr en0)"
+node native/test-lan-mdns.js "$(ipconfig getifaddr en0)" cam
 ```
 
-The controller runs only in tests. Loopback uses TCP 51928 and a unicast DNS fixture on UDP 51929. LAN mode listens on the selected private IPv4 address for TCP and joins IPv4 mDNS on UDP 5353. The responder publishes PTR, SRV, TXT and A records. It lacks full conflict probing and known-answer suppression. Verify multicast separately.
+The controller runs only in tests. Loopback uses TCP 51928/UDP 51929 (`nest-hap`) and TCP 51930/UDP 51931 (`nest-hap-cam`). LAN mode listens on the selected private IPv4 address for TCP and joins IPv4 mDNS on UDP 5353. The responder publishes PTR, SRV, TXT and A records. It lacks full conflict probing and known-answer suppression. Verify multicast separately.
 
 ## Manual Apple Home acceptance
 
-On a trusted isolated LAN, from homekit, initialize a brand new private directory once. Keep the displayed code private. Use the actual Wi-Fi interface for the IP lookup.
+On a trusted isolated LAN, from `homekit`, initialize a separate private directory once (`~/.nest-native-dev` for the light, `~/.nest-native-cam` for the camera). Keep displayed codes private and leave `~/.nest-hap-synthetic` untouched.
 
 ```sh
-bin=build/native/intel/nest-hap
-state="$HOME/.nest-native-dev"
+bin=build/native/intel/nest-hap-cam
+state="$HOME/.nest-native-cam"
 "$bin" "$state" --init
 "$bin" "$state" "$(ipconfig getifaddr en0)" --enroll
 ```
 
-Browse with `dns-sd -B _hap._tcp local.`. Select the new light in Apple Home and enter the code manually within five minutes. Toggle it, stop only this process with Ctrl-C, restart without --enroll and verify the same tile responds. Retire only the test light in Home while running. Confirm the server exits after the final administrator is removed. Keep the existing prototype and QR untouched.
+Browse with `dns-sd -B _hap._tcp local.`. Add **Nest Native Cam** in Apple Home with the printed 8-digit code within five minutes. Verify the JPEG preview snapshot, open live view to confirm moving H.264 video, close and reopen live view to verify repeated sessions, restart without `--enroll` to confirm paired reconnect, and remove only the test camera when finished.
 
-The store is a private, versioned binary snapshot with SHA-256 corruption detection, a directory lock and synced atomic replacement. It contains secrets. No encryption at rest or rollback protection is provided. The Linux build seeds Mbed TLS CTR_DRBG from nonblocking /dev/random and exits on insufficient input. Check entropy, kernel compatibility, syscall and threading behavior before a trial.
+The store is a private, versioned binary snapshot with SHA-256 corruption detection, a directory lock and synced atomic replacement. It contains secrets. No encryption at rest or rollback protection is provided. The Linux build seeds Mbed TLS CTR_DRBG from nonblocking `/dev/random` and exits on insufficient input. Check entropy, kernel compatibility, syscall and threading behavior before a trial.
 
 ## Integration and rollback
 
@@ -41,6 +48,8 @@ First run the ARM artifact in isolation under ARM1176 emulation, then qualify th
 
 ## Checkpoint measurements
 
-Intel executable 302,064 bytes, libSystem only. Peak process RSS 2,514,944–2,609,152 bytes in the loopback test. Passed DNS record decoding, plaintext rejection, wrong PIN rejection, setup, encrypted read/write, paired restart, closed enrollment, revocation and corrupt store rejection. LAN multicast mDNS test (`test-lan-mdns.js`) passed PTR/SRV/TXT/A, `dns-sd -B`/`-L` discovery and resolution, and `TTL=0` goodbye on SIGTERM. Physical iPhone Apple Home acceptance passed (macOS firewall disabled): manual-code pairing (`sf=0`, live RSS 1.13 MiB), encrypted lamp control, clean "No Response" on stop, automatic reconnect on restart without `--enroll` (live RSS 2.37 MiB), and clean `exit 0` on pairing removal.
-
-ARM executable 313,644 bytes, ELF32 ARM v6 EABI5 soft-float flags 0x5000200, static with no interpreter or dynamic dependencies, non-executable stack. Sections: `.text` 265,840 B, `.rodata` 39,252 B, `.data` 920 B, `.bss` 605,552 B (`PT_LOAD` MemSiz 921,860 B / 900.3 KiB). SHA-256 `3119b3d8f41927bea6d1588f9f785722479d0861b45eab3ab5d16bd256d210b8`. Static audit (`audit-arm.py`) verified 0 forbidden ARMv7/VFP/unknown instructions across 66,480 disassembled lines, 0 `pthread`/`clone` references across 112 object files, ARMv6 CP15 barriers (`mcr p15`), and only fallback-verified or ARM-private syscalls above Linux 2.6.38 (`statx` 397 -> `stat64`/`fstat64`, `clock_gettime64` 403 -> `clock_gettime`, `__ARM_NR_set_tls` 983045). Zig emitted a musl startup prototype warning. ARM1176 QEMU execution (no local `qemu-arm`, Docker daemon stopped), on-device `/dev/random` nonblocking entropy behavior on Linux 2.6.38.8, device RSS, and firewall-enabled LAN acceptance remain pending.
+- **Intel `nest-hap` (light):** 302,120 bytes, `libSystem` only. Loopback Peak RSS 2.40–2.49 MiB. Passed full controller suite, LAN mDNS, and full physical iPhone Apple Home acceptance (pairing, encrypted toggle, stop "No Response", restart reconnect without `--enroll`, clean `exit 0` on pairing removal; macOS firewall was off during iPhone run).
+- **Intel `nest-hap-cam` (camera):** 409,680 bytes, `libSystem` only. Loopback Peak RSS 2,887,680 bytes (2.75 MiB) across snapshots + repeated SRTP sessions. Passed `ci=17` discovery, plaintext 470 denial (`/accessories` & `/resource`), Pair Setup, encrypted `POST /resource` 12,227 B JPEG snapshot, `SetupEndpoints` write-response (`r:true`) & readback, disabled-SRTP rejection, live RFC 3711 SRTP AES-128 & AES-256 decryption + HMAC-SHA1-80 verification, SRTCP Sender Reports, H.264 SPS/PPS/IDR/FU-A/P-frame depacketization via `relay.c`, inbound SRTCP RR keepalive, suspend/resume, repeated sessions with 0 UDP socket leaks, abrupt HAP disconnect cleanup via `session.c`, paired restart snapshot, pairing removal `exit 0`, and LAN mDNS (`ci=17`, port 51930). Physical iPhone live video acceptance pending owner test.
+- **ARMv6 `nest-hap`:** 313,692 bytes, SHA-256 `fe8e6f3d880c39483b2a50300bc1ad1fe51dcac6f74d427f20b82221578b8745`, `PT_LOAD` MemSiz 900.3 KiB.
+- **ARMv6 `nest-hap-cam`:** 411,220 bytes, ELF32 ARMv6 EABI5 soft-float (`0x5000200`), static, non-executable stack, SHA-256 `06b9db78ac06d06bf1e2c62ece2822fffdfbd55387adfdab8d6df928a927f8e8`. Sections: `.text` 309,492 B, `.rodata` 90,972 B, `.data` 1,000 B, `.bss` 809,864 B (`PT_LOAD` MemSiz 1,220,464 B / 1,191.9 KiB). Static audit (`audit-arm.py`) verified 0 forbidden ARMv7/VFP/unknown instructions across 77,393 disassembled lines, 0 `pthread`/`clone` symbols across 135 ARM object files, and only fallback-verified or ARM-private syscalls above Linux 2.6.38 (`397`, `403`, `983045`).
+- **Pending:** physical iPhone camera snapshot/video test, microphone audio integration into `nest-hap-cam`, ARM1176 QEMU execution (no local `qemu-arm`, Docker daemon stopped), Linux 2.6.38.8 `/dev/random` nonblocking entropy qualification, and firewall-enabled LAN acceptance.

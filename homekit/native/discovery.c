@@ -188,7 +188,7 @@ void HAPPlatformServiceDiscoveryRegister(HAPPlatformServiceDiscoveryRef s, const
     port = tcp;
     local = bind_ip.s_addr == htonl(INADDR_LOOPBACK);
     group = (struct sockaddr_in){.sin_family = AF_INET,
-                                 .sin_port = htons(local ? 51929 : 5353),
+                                 .sin_port = htons(local ? (uint16_t)(native_port + 1) : 5353),
                                  .sin_addr.s_addr = local ? bind_ip.s_addr : inet_addr("224.0.0.251")};
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     check(fd >= 0);

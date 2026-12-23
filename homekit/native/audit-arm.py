@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static ARM1176 / Linux 2.6.38.8 compatibility audit for homekit/build/native/arm/nest-hap."""
+"""Static ARM1176 / Linux 2.6.38.8 compatibility audit for native ARMv6 binaries."""
 import glob
 import hashlib
 import re
@@ -8,7 +8,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent / 'build/native/arm'
-BIN = ROOT / 'nest-hap'
 READELF = '/usr/local/opt/llvm/bin/llvm-readelf'
 OBJDUMP = '/usr/local/opt/llvm/bin/llvm-objdump'
 NM = '/usr/local/opt/llvm/bin/llvm-nm'
@@ -31,22 +30,22 @@ def run(cmd):
     return subprocess.check_output(cmd, text=True)
 
 
-def main():
-    if not BIN.exists():
-        sys.exit(f'Missing ARM binary: {BIN}')
+def audit_binary(bin_path):
+    if not bin_path.exists():
+        sys.exit(f'Missing ARM binary: {bin_path}')
 
-    data = BIN.read_bytes()
+    data = bin_path.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
 
-    hdr = run([READELF, '-h', '-l', '-S', '-A', str(BIN)])
+    hdr = run([READELF, '-h', '-l', '-S', '-A', str(bin_path)])
     assert 'Class:                             ELF32' in hdr
     assert 'Machine:                           ARM' in hdr
     assert 'Flags:                             0x5000200' in hdr
-    assert 'INTERP' not in hdr, 'Unexpected dynamic interpreter'
-    assert 'DYNAMIC' not in hdr, 'Unexpected dynamic segment'
-    assert 'GNU_STACK' in hdr and 'RWE' not in hdr, 'Executable stack detected'
-    assert 'Value: arm1176jz-s' in hdr, 'Unexpected CPU_name'
-    assert 'Description: ARM v6' in hdr, 'Unexpected CPU_arch'
+    assert 'INTERP' not in hdr, f'{bin_path.name}: unexpected dynamic interpreter'
+    assert 'DYNAMIC' not in hdr, f'{bin_path.name}: unexpected dynamic segment'
+    assert 'GNU_STACK' in hdr and 'RWE' not in hdr, f'{bin_path.name}: executable stack detected'
+    assert 'Value: arm1176jz-s' in hdr, f'{bin_path.name}: unexpected CPU_name'
+    assert 'Description: ARM v6' in hdr, f'{bin_path.name}: unexpected CPU_arch'
 
     pt_load_memsz = 0
     for line in hdr.splitlines():
@@ -59,10 +58,9 @@ def main():
         if m:
             sections[m.group(1)] = int(m.group(2), 16)
 
-    # Disassembly audit for ARMv7/VFP instructions and syscalls
-    dis = run([OBJDUMP, '-d', '--triple=armv6-none-eabi', str(BIN)]).splitlines()
+    dis = run([OBJDUMP, '-d', '--triple=armv6-none-eabi', str(bin_path)]).splitlines()
     bad = [l.strip() for l in dis if FORBIDDEN_INSNS.search(l)]
-    assert not bad, f'Forbidden ARMv7/VFP/unknown instructions: {bad[:5]}'
+    assert not bad, f'{bin_path.name}: forbidden ARMv7/VFP/unknown instructions: {bad[:5]}'
 
     syscalls = set()
     for idx, line in enumerate(dis):
@@ -86,12 +84,27 @@ def main():
 
     post = sorted(n for n in syscalls if n > 369)
     for n in post:
-        assert n in ALLOWED_POST_2638, f'Unapproved post-2.6.38 syscall: {n}'
+        assert n in ALLOWED_POST_2638, f'{bin_path.name}: unapproved post-2.6.38 syscall: {n}'
         name, fallbacks = ALLOWED_POST_2638[n]
         if fallbacks:
-            assert fallbacks & syscalls, f'Syscall {n} ({name}) missing fallback {fallbacks}'
+            assert fallbacks & syscalls, f'{bin_path.name}: syscall {n} ({name}) missing fallback {fallbacks}'
 
-    # Object file symbol audit for pthread / clone
+    print(f'ARM ELF audit passed: {bin_path.name}')
+    print(f'  Size: {len(data)} bytes | SHA-256: {sha}')
+    print(f'  .text: {sections.get(".text", 0)} B | .rodata: {sections.get(".rodata", 0)} B | '
+          f'.data: {sections.get(".data", 0)} B | .bss: {sections.get(".bss", 0)} B')
+    print(f'  PT_LOAD MemSiz: {pt_load_memsz} bytes ({pt_load_memsz / 1024:.1f} KiB)')
+    print(f'  ARMv6 ISA: 0 forbidden ARMv7/VFP/unknown instructions across {len(dis)} lines')
+    print(f'  Syscalls > 369 (all fallback-verified or ARM-private): {post}')
+
+
+def main():
+    targets = sys.argv[1:] or [name for name in ('nest-hap', 'nest-hap-cam') if (ROOT / name).exists()]
+    if not targets:
+        sys.exit(f'No ARM binaries found in {ROOT}')
+    for name in targets:
+        audit_binary(ROOT / name)
+
     objs = glob.glob(str(ROOT / '*.o'))
     assert objs, 'No ARM object files found'
     nm_out = run([NM, '-u', *objs])
@@ -100,15 +113,7 @@ def main():
         if re.search(r'\b(pthread_|__clone|clone)\b', l) and 'mbedtls_' not in l
     ]
     assert not bad_syms, f'Unexpected thread symbols: {bad_syms}'
-
-    print(f'ARM ELF audit passed: {BIN.name}')
-    print(f'  Size: {len(data)} bytes | SHA-256: {sha}')
-    print(f'  .text: {sections.get(".text", 0)} B | .rodata: {sections.get(".rodata", 0)} B | '
-          f'.data: {sections.get(".data", 0)} B | .bss: {sections.get(".bss", 0)} B')
-    print(f'  PT_LOAD MemSiz: {pt_load_memsz} bytes ({pt_load_memsz / 1024:.1f} KiB)')
-    print(f'  ARMv6 ISA: 0 forbidden ARMv7/VFP/unknown instructions across {len(dis)} lines')
-    print(f'  Threads: 0 pthread/clone symbols in {len(objs)} object files')
-    print(f'  Syscalls > 369 (all fallback-verified or ARM-private): {post}')
+    print(f'Object symbol audit passed: 0 pthread/clone symbols across {len(objs)} ARM object files')
 
 
 if __name__ == '__main__':

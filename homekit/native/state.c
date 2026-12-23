@@ -17,7 +17,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef NATIVE_HAP_PORT
+#define NATIVE_HAP_PORT 51928
+#endif
 struct in_addr bind_ip;
+uint16_t native_port = NATIVE_HAP_PORT;
 char native_serial[13];
 static int dir;
 static bool initialize, enroll;
@@ -256,7 +260,7 @@ static void tick(HAPPlatformTimerRef ref, void *ctx) {
         return;
     }
     if (current != paired || !ref)
-        fprintf(stderr, "Native HAP TCP 51928, %s\n",
+        fprintf(stderr, "Native HAP TCP %u, %s\n", (unsigned)native_port,
                 current ? "paired" : "enrollment open for 5 minutes");
     paired = current;
     HAPPlatformTimerRef next;

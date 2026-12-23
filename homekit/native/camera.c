@@ -1,0 +1,1444 @@
+// Standalone Native HomeKit IP Camera accessory using Apple HomeKit ADK,
+// Cisco libsrtp (Mbed TLS backend), and homekit/media/{relay,session}.c.
+#include "HAP.h"
+#include "HAPPlatform+Init.h"
+#include "HAPPlatformFileHandle.h"
+#include "HAPPlatformRunLoop+Init.h"
+#include "cam_fixtures.h"
+#include "native.h"
+#include "relay.h"
+#include "session.h"
+#include "srtp.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+// Service & characteristic IIDs for the native camera accessory.
+#define kIID_CameraRTP0                     ((uint64_t)0x0030)
+#define kIID_CameraRTP0_SupportedVideo      ((uint64_t)0x0031)
+#define kIID_CameraRTP0_SupportedAudio      ((uint64_t)0x0032)
+#define kIID_CameraRTP0_SupportedRTP        ((uint64_t)0x0033)
+#define kIID_CameraRTP0_SelectedRTP         ((uint64_t)0x0034)
+#define kIID_CameraRTP0_SetupEndpoints      ((uint64_t)0x0035)
+#define kIID_CameraRTP0_StreamingStatus     ((uint64_t)0x0036)
+#define kIID_CameraRTP0_Active              ((uint64_t)0x0037)
+
+#define kIID_CameraRTP1                     ((uint64_t)0x0040)
+#define kIID_CameraRTP1_SupportedVideo      ((uint64_t)0x0041)
+#define kIID_CameraRTP1_SupportedAudio      ((uint64_t)0x0042)
+#define kIID_CameraRTP1_SupportedRTP        ((uint64_t)0x0043)
+#define kIID_CameraRTP1_SelectedRTP         ((uint64_t)0x0044)
+#define kIID_CameraRTP1_SetupEndpoints      ((uint64_t)0x0045)
+#define kIID_CameraRTP1_StreamingStatus     ((uint64_t)0x0046)
+#define kIID_CameraRTP1_Active              ((uint64_t)0x0047)
+
+#define kIID_Microphone                     ((uint64_t)0x0050)
+#define kIID_Microphone_Mute                ((uint64_t)0x0051)
+
+// Camera characteristic UUIDs defined in ADK HAPCharacteristicTypes.c (omitted from public header).
+extern const HAPUUID kHAPCharacteristicType_SupportedVideoStreamConfiguration;
+extern const HAPUUID kHAPCharacteristicType_SupportedAudioStreamConfiguration;
+extern const HAPUUID kHAPCharacteristicType_SupportedRTPConfiguration;
+extern const HAPUUID kHAPCharacteristicType_SelectedRTPStreamConfiguration;
+extern const HAPUUID kHAPCharacteristicType_SetupEndpoints;
+extern const HAPUUID kHAPCharacteristicType_StreamingStatus;
+extern const HAPUUID kHAPCharacteristicType_Mute;
+extern const HAPUUID kHAPCharacteristicType_Active;
+
+#define kHAPCharacteristicDebugDescription_SupportedVideoStreamConfiguration "supported-video-stream-configuration"
+#define kHAPCharacteristicDebugDescription_SupportedAudioStreamConfiguration "supported-audio-stream-configuration"
+#define kHAPCharacteristicDebugDescription_SupportedRTPConfiguration "supported-rtp-configuration"
+#define kHAPCharacteristicDebugDescription_SelectedRTPStreamConfiguration "selected-rtp-stream-configuration"
+#define kHAPCharacteristicDebugDescription_SetupEndpoints "setup-endpoints"
+#define kHAPCharacteristicDebugDescription_StreamingStatus "streaming-status"
+#define kHAPCharacteristicDebugDescription_Mute "mute"
+#ifndef kHAPCharacteristicDebugDescription_Active
+#define kHAPCharacteristicDebugDescription_Active "active"
+#endif
+
+// Reused core services from ADK DB.c (17 attributes) + 2*8 camera + 2 mic = 35.
+extern const HAPService accessoryInformationService;
+extern const HAPService hapProtocolInformationService;
+extern const HAPService pairingService;
+
+static const HAPService cameraRTPService0;
+static const HAPService cameraRTPService1;
+static const HAPService microphoneService;
+static const HAPTLV8Characteristic camera0StreamingStatusChar;
+static const HAPTLV8Characteristic camera1StreamingStatusChar;
+static const HAPUInt8Characteristic camera0ActiveChar;
+static const HAPUInt8Characteristic camera1ActiveChar;
+static const HAPBoolCharacteristic microphoneMuteChar;
+
+static HAPAccessory cameraAccessory;
+
+// ---- Helpers for little-endian / big-endian ----
+
+static uint16_t read_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void write_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)((v >> 16) & 0xff);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xff);
+    p[2] = (uint8_t)((v >> 8) & 0xff);
+    p[3] = (uint8_t)(v & 0xff);
+}
+
+static uint32_t random_nonzero_u32(void) {
+    uint32_t v = 0;
+    while (!v)
+        HAPPlatformRandomNumberFill(&v, sizeof v);
+    return v;
+}
+
+// ---- Session owner mapping (unique monotonic uint64_t per HAP session) ----
+
+typedef struct {
+    HAPSessionRef *session;
+    uint64_t owner;
+} session_map_entry;
+
+static session_map_entry session_map[8];
+static uint64_t next_owner_id = 1;
+
+static uint64_t owner_for_session(HAPSessionRef *s) {
+    if (!s)
+        return 0;
+    for (size_t i = 0; i < 8; ++i) {
+        if (session_map[i].session == s)
+            return session_map[i].owner;
+    }
+    return 0;
+}
+
+// ---- Pending SetupEndpoints & Active SRTP Transport (fixed 2-slot static pool) ----
+
+typedef struct {
+    uint8_t suite;          // 0 = AES_CM_128_HMAC_SHA1_80, 1 = AES_256_CM_HMAC_SHA1_80
+    uint8_t key_len;        // 16 or 32
+    uint8_t key[32];
+    uint8_t salt[14];
+} srtp_params_t;
+
+typedef struct {
+    bool valid;
+    uint8_t status;         // 0=Success, 1=Busy, 2=Error
+    bool has_session_id;
+    uint8_t session_id[16];
+    uint64_t owner;
+    stream_slot *slot;
+    struct sockaddr_in remote_video;
+    struct sockaddr_in remote_audio;
+    int video_fd;
+    int audio_fd;
+    uint16_t local_video_port;
+    uint16_t local_audio_port;
+    srtp_params_t ctrl_video;
+    srtp_params_t ctrl_audio;
+    srtp_params_t acc_video;
+    srtp_params_t acc_audio;
+    uint32_t acc_video_ssrc;
+    uint32_t acc_audio_ssrc;
+} pending_setup_t;
+
+typedef struct {
+    bool in_use;
+    int svc_idx;
+    stream_slot *slot;
+    int video_fd;
+    int audio_fd;
+    HAPPlatformFileHandleRef video_handle;
+    struct sockaddr_in remote_video;
+    struct sockaddr_in remote_audio;
+    srtp_t tx_ctx;
+    srtp_t rx_ctx;
+    uint32_t local_video_ssrc;
+    uint32_t pkt_count;
+    uint32_t octet_count;
+    uint32_t last_rtp_ts;
+    HAPTime next_rtcp_ms;
+    uint32_t rtcp_interval_ms;
+    bool suspended;
+} cam_transport_t;
+
+static struct {
+    HAPAccessoryServerRef *server;
+    HAPPlatformKeyValueStoreRef kv;
+    bool active[2];
+    bool mic_mute;
+    session_pool pool;
+    pending_setup_t pending[2];
+    cam_transport_t transports[2];
+    uint8_t selected_raw[2][256];
+    size_t selected_len[2];
+    HAPPlatformTimerRef frame_timer;
+    HAPPlatformTimerRef sweep_timer;
+    relay_source video_src;
+    uint32_t src_ts;
+    uint16_t src_seq;
+    size_t au_idx;
+    size_t nal_cursor;
+    bool srtp_ready;
+    bool stopping;
+} cam;
+
+// ---- Forward declarations ----
+
+static void raise_streaming_status(int svc_idx);
+static void update_frame_timer(void);
+
+static int open_udp_socket(uint16_t *out_port) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return -1;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr = bind_ip;
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof addr;
+    if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) {
+        close(fd);
+        return -1;
+    }
+    *out_port = ntohs(addr.sin_port);
+    return fd;
+}
+
+static void clear_pending_sockets(pending_setup_t *p) {
+    if (p->video_fd >= 0) {
+        close(p->video_fd);
+        p->video_fd = -1;
+    }
+    if (p->audio_fd >= 0) {
+        close(p->audio_fd);
+        p->audio_fd = -1;
+    }
+}
+
+static void clear_pending(int svc_idx) {
+    pending_setup_t *p = &cam.pending[svc_idx];
+    clear_pending_sockets(p);
+    HAPRawBufferZero(p, sizeof *p);
+    p->video_fd = -1;
+    p->audio_fd = -1;
+}
+
+static bool init_srtp_ctx(srtp_t *ctx, srtp_ssrc_type_t dir, const srtp_params_t *sp) {
+    srtp_policy_t pol;
+    memset(&pol, 0, sizeof pol);
+    if (sp->suite == 0 && sp->key_len == 16) {
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&pol.rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&pol.rtcp);
+    } else if (sp->suite == 1 && sp->key_len == 32) {
+        srtp_crypto_policy_set_aes_cm_256_hmac_sha1_80(&pol.rtp);
+        srtp_crypto_policy_set_aes_cm_256_hmac_sha1_80(&pol.rtcp);
+    } else {
+        return false;
+    }
+    uint8_t key_salt[46];
+    memcpy(key_salt, sp->key, sp->key_len);
+    memcpy(key_salt + sp->key_len, sp->salt, 14);
+    pol.ssrc.type = dir;
+    pol.key = key_salt;
+    pol.window_size = 128;
+    pol.allow_repeat_tx = 0;
+    srtp_err_status_t st = srtp_create(ctx, &pol);
+    HAPRawBufferZero(key_salt, sizeof key_salt);
+    return st == srtp_err_status_ok;
+}
+
+static void release_transport(void *arg) {
+    cam_transport_t *t = (cam_transport_t *)arg;
+    if (!t || !t->in_use)
+        return;
+    int svc_idx = t->svc_idx;
+    if (t->video_handle) {
+        HAPPlatformFileHandleDeregister(t->video_handle);
+        t->video_handle = 0;
+    }
+    if (t->video_fd >= 0) {
+        close(t->video_fd);
+        t->video_fd = -1;
+    }
+    if (t->audio_fd >= 0) {
+        close(t->audio_fd);
+        t->audio_fd = -1;
+    }
+    if (t->tx_ctx) {
+        srtp_dealloc(t->tx_ctx);
+        t->tx_ctx = NULL;
+    }
+    if (t->rx_ctx) {
+        srtp_dealloc(t->rx_ctx);
+        t->rx_ctx = NULL;
+    }
+    HAPRawBufferZero(t, sizeof *t);
+    t->video_fd = -1;
+    t->audio_fd = -1;
+    cam.selected_len[svc_idx] = 0;
+    if (!cam.stopping) {
+        raise_streaming_status(svc_idx);
+        update_frame_timer();
+    }
+}
+
+static void send_rtcp_sr(cam_transport_t *t, HAPTime now_ms) {
+    if (!t->in_use || !t->tx_ctx || t->video_fd < 0)
+        return;
+    uint8_t buf[28 + AUTH_SPACE];
+    memset(buf, 0, sizeof buf);
+    buf[0] = 0x80; // V=2, P=0, RC=0
+    buf[1] = 200;  // PT=SR
+    buf[2] = 0x00;
+    buf[3] = 0x06; // length = 6 words (28 bytes)
+    write_be32(buf + 4, t->local_video_ssrc);
+    // NTP timestamp (seconds since 1900 + fractional)
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint32_t ntp_sec = (uint32_t)((uint64_t)ts.tv_sec + 2208988800ULL);
+    uint32_t ntp_frac = (uint32_t)(((uint64_t)ts.tv_nsec << 32) / 1000000000ULL);
+    write_be32(buf + 8, ntp_sec);
+    write_be32(buf + 12, ntp_frac);
+    write_be32(buf + 16, t->last_rtp_ts);
+    write_be32(buf + 20, t->pkt_count);
+    write_be32(buf + 24, t->octet_count);
+    int len = 28;
+    if (srtp_protect_rtcp(t->tx_ctx, buf, &len) == srtp_err_status_ok) {
+        (void)sendto(t->video_fd, buf, (size_t)len, MSG_DONTWAIT,
+                     (const struct sockaddr *)&t->remote_video, sizeof t->remote_video);
+    }
+    t->next_rtcp_ms = now_ms + t->rtcp_interval_ms;
+}
+
+static bool srtp_video_out(void *arg, uint8_t *buf, size_t len) {
+    cam_transport_t *t = (cam_transport_t *)arg;
+    if (!t || !t->in_use || !t->tx_ctx || t->video_fd < 0 || len < 12)
+        return false;
+    t->pkt_count++;
+    t->octet_count += (uint32_t)(len - 12);
+    t->last_rtp_ts = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
+                     ((uint32_t)buf[6] << 8) | buf[7];
+    int srtp_len = (int)len;
+    if (srtp_protect(t->tx_ctx, buf, &srtp_len) != srtp_err_status_ok)
+        return false;
+    ssize_t sent = sendto(t->video_fd, buf, (size_t)srtp_len, MSG_DONTWAIT,
+                          (const struct sockaddr *)&t->remote_video, sizeof t->remote_video);
+    return sent == srtp_len || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+}
+
+static void on_video_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEvent ev, void *ctx) {
+    (void)h;
+    if (!ev.isReadyForReading)
+        return;
+    cam_transport_t *t = (cam_transport_t *)ctx;
+    if (!t || !t->in_use || t->video_fd < 0 || !t->rx_ctx || !t->slot)
+        return;
+    uint8_t buf[1500];
+    for (;;) {
+        ssize_t n = recvfrom(t->video_fd, buf, sizeof buf, MSG_DONTWAIT, NULL, NULL);
+        if (n <= 0)
+            break;
+        // RFC 5761 RTCP demux: PT 192..223 (SR=200, RR=201, SDES=202, BYE=203, APP=204)
+        if (n >= 16 && (buf[0] & 0xc0) == 0x80 && buf[1] >= 192 && buf[1] <= 223) {
+            int len = (int)n;
+            if (srtp_unprotect_rtcp(t->rx_ctx, buf, &len) == srtp_err_status_ok) {
+                (void)feedback(t->slot, t->slot->owner, HAPPlatformClockGetCurrent());
+            }
+        }
+    }
+}
+
+// ---- Synthetic H.264 Producer -> homekit/media/relay.c -> libsrtp ----
+
+static void feed_nal_to_relay(const uint8_t *nal, size_t n, uint32_t ts, bool last_in_au) {
+    const size_t max_payload = 1200;
+    uint8_t pkt[PACKET_LIMIT];
+    pkt[0] = 0x80;
+    write_be32(pkt + 4, ts);
+    write_be32(pkt + 8, 0x4E455354u); // synthetic source SSRC
+
+    if (n <= max_payload) {
+        pkt[1] = (uint8_t)(96 | (last_in_au ? 128 : 0));
+        pkt[2] = (uint8_t)(cam.src_seq >> 8);
+        pkt[3] = (uint8_t)(cam.src_seq++);
+        memcpy(pkt + 12, nal, n);
+        (void)relay_feed(&cam.video_src, pkt, 12 + n);
+        return;
+    }
+
+    // Fragment into FU-A packets (exact format expected by relay_feed)
+    uint8_t hdr = nal[0];
+    const uint8_t *p = nal + 1;
+    size_t rem = n - 1;
+    bool first = true;
+    while (rem > 0) {
+        size_t chunk = rem > max_payload - 2 ? max_payload - 2 : rem;
+        bool last = (rem == chunk);
+        pkt[1] = (uint8_t)(96 | ((last && last_in_au) ? 128 : 0));
+        pkt[2] = (uint8_t)(cam.src_seq >> 8);
+        pkt[3] = (uint8_t)(cam.src_seq++);
+        pkt[12] = (uint8_t)((hdr & 0xe0) | 28);
+        pkt[13] = (uint8_t)((hdr & 0x1f) | (first ? 0x80 : 0) | (last ? 0x40 : 0));
+        memcpy(pkt + 14, p, chunk);
+        (void)relay_feed(&cam.video_src, pkt, 14 + chunk);
+        p += chunk;
+        rem -= chunk;
+        first = false;
+    }
+}
+
+static bool any_active_stream(void) {
+    for (int i = 0; i < 2; ++i) {
+        if (cam.pool.slots[i].playing)
+            return true;
+    }
+    return false;
+}
+
+static void frame_tick(HAPPlatformTimerRef timer, void *ctx) {
+    (void)timer;
+    (void)ctx;
+    cam.frame_timer = 0;
+    if (cam.stopping || !any_active_stream())
+        return;
+
+    // Advance one access unit (all NALs up to is_last_in_au == 1) through relay_feed.
+    HAPTime now = HAPPlatformClockGetCurrent();
+    if (cam.nal_cursor >= CAM_H264_NAL_COUNT)
+        cam.nal_cursor = 0;
+    bool emitted = false;
+    while (cam.nal_cursor < CAM_H264_NAL_COUNT) {
+        const cam_nal_t *nal = &cam_h264_nals[cam.nal_cursor++];
+        bool last = nal->is_last_in_au != 0;
+        feed_nal_to_relay(cam_h264_data + nal->offset, nal->length, cam.src_ts, last);
+        if (last) {
+            emitted = true;
+            break;
+        }
+    }
+    if (cam.nal_cursor >= CAM_H264_NAL_COUNT)
+        cam.nal_cursor = 0;
+    cam.src_ts += 3000; // 30 fps @ 90 kHz RTP clock
+
+    if (emitted) {
+        for (int i = 0; i < 2; ++i) {
+            stream_slot *s = &cam.pool.slots[i];
+            if (!s->playing || !s->transport)
+                continue;
+            cam_transport_t *t = (cam_transport_t *)s->transport;
+            if (t->suspended)
+                continue;
+            if (now >= t->next_rtcp_ms)
+                send_rtcp_sr(t, now);
+            (void)relay_emit(&cam.video_src, &s->video, srtp_video_out, t);
+        }
+    }
+
+    if (!cam.stopping && any_active_stream()) {
+        (void)HAPPlatformTimerRegister(&cam.frame_timer, now + 33, frame_tick, NULL);
+    }
+}
+
+static void update_frame_timer(void) {
+    if (any_active_stream()) {
+        if (!cam.frame_timer) {
+            // Reset producer to AU 0 (SPS+PPS+IDR) when transitioning 0 -> 1 active stream.
+            memset(&cam.video_src, 0, sizeof cam.video_src);
+            cam.nal_cursor = 0;
+            cam.src_seq = 1;
+            (void)HAPPlatformTimerRegister(&cam.frame_timer, HAPPlatformClockGetCurrent() + 5, frame_tick, NULL);
+        }
+    } else if (cam.frame_timer) {
+        HAPPlatformTimerDeregister(cam.frame_timer);
+        cam.frame_timer = 0;
+    }
+}
+
+static void sweep_tick(HAPPlatformTimerRef timer, void *ctx) {
+    (void)timer;
+    (void)ctx;
+    cam.sweep_timer = 0;
+    if (cam.stopping)
+        return;
+    HAPTime now = HAPPlatformClockGetCurrent();
+    sweep(&cam.pool, 0, now);
+    // Clean up pending setups whose reservation timed out
+    for (int i = 0; i < 2; ++i) {
+        if (cam.pending[i].valid && cam.pending[i].slot && !cam.pending[i].slot->owner) {
+            clear_pending(i);
+            raise_streaming_status(i);
+        }
+    }
+    (void)HAPPlatformTimerRegister(&cam.sweep_timer, now + 1000, sweep_tick, NULL);
+}
+
+// ---- POST /resource JPEG snapshot handler (called only on verified encrypted HAP sessions) ----
+
+static bool find_json_image_request(const char *body, size_t len) {
+    if (!body || len < 10 || len > 1024)
+        return false;
+    // Copy to NUL-terminated stack buffer for safe substring check.
+    char tmp[1025];
+    memcpy(tmp, body, len);
+    tmp[len] = '\0';
+    return strstr(tmp, "\"resource-type\"") != NULL && strstr(tmp, "\"image\"") != NULL;
+}
+
+bool native_handle_resource(const char *reqBody, size_t reqLen, char *outBuf, size_t outCap, size_t *outLen) {
+    if (!find_json_image_request(reqBody, reqLen))
+        return false;
+    char hdr[128];
+    int hlen = snprintf(hdr, sizeof hdr,
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: image/jpeg\r\n"
+                        "Content-Length: %zu\r\n\r\n",
+                        (size_t)CAM_JPEG_LEN);
+    if (hlen <= 0 || (size_t)hlen + (size_t)CAM_JPEG_LEN > outCap)
+        return false;
+    memcpy(outBuf, hdr, (size_t)hlen);
+    memcpy(outBuf + hlen, cam_jpeg_data, CAM_JPEG_LEN);
+    *outLen = (size_t)hlen + (size_t)CAM_JPEG_LEN;
+    return true;
+}
+
+// ---- TLV8 helpers ----
+
+static HAPError append_tlv(HAPTLVWriterRef *w, uint8_t type, const void *bytes, size_t len) {
+    return HAPTLVWriterAppend(w, &(const HAPTLV){.type = type, .value = {.bytes = bytes, .numBytes = len}});
+}
+
+static HAPError append_sep(HAPTLVWriterRef *w) {
+    return HAPTLVWriterAppend(w, &(const HAPTLV){.type = 0x00, .value = {.bytes = NULL, .numBytes = 0}});
+}
+
+static HAPError append_u8(HAPTLVWriterRef *w, uint8_t type, uint8_t v) {
+    return append_tlv(w, type, &v, 1);
+}
+
+static HAPError append_u16(HAPTLVWriterRef *w, uint8_t type, uint16_t v) {
+    uint8_t b[2];
+    write_le16(b, v);
+    return append_tlv(w, type, b, 2);
+}
+
+static HAPError append_u32(HAPTLVWriterRef *w, uint8_t type, uint32_t v) {
+    uint8_t b[4];
+    write_le32(b, v);
+    return append_tlv(w, type, b, 4);
+}
+
+static int service_index(const HAPService *svc) {
+    return (svc && svc->iid == kIID_CameraRTP1) ? 1 : 0;
+}
+
+static uint8_t current_streaming_status(int svc_idx) {
+    if (!cam.active[svc_idx])
+        return 2; // Unavailable
+    for (int i = 0; i < 2; ++i) {
+        if (cam.transports[i].in_use && cam.transports[i].svc_idx == svc_idx)
+            return 1; // In Use
+    }
+    return 0; // Available
+}
+
+static void raise_streaming_status(int svc_idx) {
+    if (!cam.server || cam.stopping)
+        return;
+    const HAPService *svc = svc_idx == 0 ? &cameraRTPService0 : &cameraRTPService1;
+    const HAPCharacteristic *chr =
+        (const HAPCharacteristic *)(svc_idx == 0 ? &camera0StreamingStatusChar : &camera1StreamingStatusChar);
+    HAPAccessoryServerRaiseEvent(cam.server, chr, svc, &cameraAccessory);
+}
+
+// ---- Characteristic Read/Write Callbacks ----
+
+static HAPError handle_identify(HAPAccessoryServerRef *server, const HAPAccessoryIdentifyRequest *req, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    return kHAPError_None;
+}
+
+static HAPError handle_streaming_status_read(HAPAccessoryServerRef *server,
+                                             const HAPTLV8CharacteristicReadRequest *req,
+                                             HAPTLVWriterRef *w, void *ctx) {
+    (void)server;
+    (void)ctx;
+    return append_u8(w, 0x01, current_streaming_status(service_index(req->service)));
+}
+
+static HAPError handle_supported_rtp_read(HAPAccessoryServerRef *server,
+                                          const HAPTLV8CharacteristicReadRequest *req,
+                                          HAPTLVWriterRef *w, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    // Support AES_CM_128_HMAC_SHA1_80 (0x00) and AES_256_CM_HMAC_SHA1_80 (0x01)
+    HAPError err = append_u8(w, 0x02, 0x00);
+    if (!err) err = append_sep(w);
+    if (!err) err = append_u8(w, 0x02, 0x01);
+    return err;
+}
+
+static HAPError append_video_attr(HAPTLVWriterRef *w, uint16_t width, uint16_t height, uint8_t fps) {
+    uint8_t buf[32];
+    HAPTLVWriterRef sub;
+    HAPTLVWriterCreate(&sub, buf, sizeof buf);
+    HAPError err = append_u16(&sub, 0x01, width);
+    if (!err) err = append_u16(&sub, 0x02, height);
+    if (!err) err = append_u8(&sub, 0x03, fps);
+    if (err) return err;
+    void *bytes = NULL;
+    size_t len = 0;
+    HAPTLVWriterGetBuffer(&sub, &bytes, &len);
+    return append_tlv(w, 0x03, bytes, len);
+}
+
+static HAPError handle_supported_video_read(HAPAccessoryServerRef *server,
+                                            const HAPTLV8CharacteristicReadRequest *req,
+                                            HAPTLVWriterRef *w, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    // Video Codec Parameters: Profile Baseline (0) + Main (1), Level 3.1 (0) + 3.2 (1) + 4.0 (2), Packetization Non-interleaved (0)
+    uint8_t params_buf[64];
+    HAPTLVWriterRef pw;
+    HAPTLVWriterCreate(&pw, params_buf, sizeof params_buf);
+    HAPError err = append_u8(&pw, 0x01, 0x00);
+    if (!err) err = append_sep(&pw);
+    if (!err) err = append_u8(&pw, 0x01, 0x01);
+    if (!err) err = append_u8(&pw, 0x02, 0x00);
+    if (!err) err = append_sep(&pw);
+    if (!err) err = append_u8(&pw, 0x02, 0x01);
+    if (!err) err = append_sep(&pw);
+    if (!err) err = append_u8(&pw, 0x02, 0x02);
+    if (!err) err = append_u8(&pw, 0x03, 0x00);
+    if (err) return err;
+    void *pbytes = NULL;
+    size_t plen = 0;
+    HAPTLVWriterGetBuffer(&pw, &pbytes, &plen);
+
+    uint8_t cfg_buf[192];
+    HAPTLVWriterRef cw;
+    HAPTLVWriterCreate(&cw, cfg_buf, sizeof cfg_buf);
+    err = append_u8(&cw, 0x01, 0x00); // H.264
+    if (!err) err = append_tlv(&cw, 0x02, pbytes, plen);
+    if (!err) err = append_video_attr(&cw, 1280, 720, 30);
+    if (!err) err = append_sep(&cw);
+    if (!err) err = append_video_attr(&cw, 640, 360, 30);
+    if (!err) err = append_sep(&cw);
+    if (!err) err = append_video_attr(&cw, 320, 240, 15);
+    if (err) return err;
+    void *cbytes = NULL;
+    size_t clen = 0;
+    HAPTLVWriterGetBuffer(&cw, &cbytes, &clen);
+    return append_tlv(w, 0x01, cbytes, clen);
+}
+
+static HAPError handle_supported_audio_read(HAPAccessoryServerRef *server,
+                                            const HAPTLV8CharacteristicReadRequest *req,
+                                            HAPTLVWriterRef *w, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    uint8_t params_buf[32];
+    HAPTLVWriterRef pw;
+    HAPTLVWriterCreate(&pw, params_buf, sizeof params_buf);
+    HAPError err = append_u8(&pw, 0x01, 0x01); // 1 channel
+    if (!err) err = append_u8(&pw, 0x02, 0x00); // Variable bitrate
+    if (!err) err = append_u8(&pw, 0x03, 0x01); // 16 kHz
+    if (!err) err = append_sep(&pw);
+    if (!err) err = append_u8(&pw, 0x03, 0x02); // 24 kHz
+    if (err) return err;
+    void *pbytes = NULL;
+    size_t plen = 0;
+    HAPTLVWriterGetBuffer(&pw, &pbytes, &plen);
+
+    uint8_t cfg_buf[64];
+    HAPTLVWriterRef cw;
+    HAPTLVWriterCreate(&cw, cfg_buf, sizeof cfg_buf);
+    err = append_u16(&cw, 0x01, 0x0003); // Opus
+    if (!err) err = append_tlv(&cw, 0x02, pbytes, plen);
+    if (err) return err;
+    void *cbytes = NULL;
+    size_t clen = 0;
+    HAPTLVWriterGetBuffer(&cw, &cbytes, &clen);
+
+    err = append_tlv(w, 0x01, cbytes, clen);
+    if (!err) err = append_u8(w, 0x02, 0x00); // Comfort noise unsupported
+    return err;
+}
+
+static bool parse_srtp_params(const uint8_t *bytes, size_t len, srtp_params_t *out) {
+    memset(out, 0, sizeof *out);
+    HAPTLVReaderRef r;
+    HAPTLVReaderCreate(&r, (void *)bytes, len);
+    bool got_suite = false, got_key = false, got_salt = false;
+    for (;;) {
+        bool found = false;
+        HAPTLV tlv;
+        if (HAPTLVReaderGetNext(&r, &found, &tlv) != kHAPError_None)
+            return false;
+        if (!found)
+            break;
+        const uint8_t *v = (const uint8_t *)tlv.value.bytes;
+        if (tlv.type == 0x01 && tlv.value.numBytes == 1) {
+            out->suite = v[0];
+            got_suite = true;
+        } else if (tlv.type == 0x02 && (tlv.value.numBytes == 16 || tlv.value.numBytes == 32)) {
+            out->key_len = (uint8_t)tlv.value.numBytes;
+            memcpy(out->key, v, out->key_len);
+            got_key = true;
+        } else if (tlv.type == 0x03 && tlv.value.numBytes == 14) {
+            memcpy(out->salt, v, 14);
+            got_salt = true;
+        }
+    }
+    if (!got_suite || !got_key || !got_salt)
+        return false;
+    if (out->suite == 0 && out->key_len == 16)
+        return true;
+    if (out->suite == 1 && out->key_len == 32)
+        return true;
+    return false;
+}
+
+static bool parse_controller_addr(const uint8_t *bytes, size_t len,
+                                  struct sockaddr_in *video_out, struct sockaddr_in *audio_out) {
+    HAPTLVReaderRef r;
+    HAPTLVReaderCreate(&r, (void *)bytes, len);
+    bool got_ver = false, got_ip = false, got_vp = false, got_ap = false;
+    uint8_t ver = 0;
+    struct in_addr ip;
+    uint16_t vport = 0, aport = 0;
+    for (;;) {
+        bool found = false;
+        HAPTLV tlv;
+        if (HAPTLVReaderGetNext(&r, &found, &tlv) != kHAPError_None)
+            return false;
+        if (!found)
+            break;
+        const uint8_t *v = (const uint8_t *)tlv.value.bytes;
+        if (tlv.type == 0x01 && tlv.value.numBytes == 1) {
+            ver = v[0];
+            got_ver = true;
+        } else if (tlv.type == 0x02 && tlv.value.numBytes > 0 && tlv.value.numBytes < 64) {
+            char s[64];
+            memcpy(s, v, tlv.value.numBytes);
+            s[tlv.value.numBytes] = '\0';
+            if (inet_pton(AF_INET, s, &ip) == 1)
+                got_ip = true;
+        } else if (tlv.type == 0x03 && tlv.value.numBytes == 2) {
+            vport = read_le16(v);
+            got_vp = vport != 0;
+        } else if (tlv.type == 0x04 && tlv.value.numBytes == 2) {
+            aport = read_le16(v);
+            got_ap = aport != 0;
+        }
+    }
+    if (!got_ver || ver != 0 || !got_ip || !got_vp || !got_ap)
+        return false;
+    memset(video_out, 0, sizeof *video_out);
+    video_out->sin_family = AF_INET;
+    video_out->sin_addr = ip;
+    video_out->sin_port = htons(vport);
+    memset(audio_out, 0, sizeof *audio_out);
+    audio_out->sin_family = AF_INET;
+    audio_out->sin_addr = ip;
+    audio_out->sin_port = htons(aport);
+    return true;
+}
+
+static HAPError encode_srtp_params(HAPTLVWriterRef *w, uint8_t outer_tag, const srtp_params_t *sp) {
+    uint8_t buf[64];
+    HAPTLVWriterRef sub;
+    HAPTLVWriterCreate(&sub, buf, sizeof buf);
+    HAPError err = append_u8(&sub, 0x01, sp->suite);
+    if (!err) err = append_tlv(&sub, 0x02, sp->key, sp->key_len);
+    if (!err) err = append_tlv(&sub, 0x03, sp->salt, 14);
+    if (err) return err;
+    void *bytes = NULL;
+    size_t len = 0;
+    HAPTLVWriterGetBuffer(&sub, &bytes, &len);
+    return append_tlv(w, outer_tag, bytes, len);
+}
+
+static HAPError handle_setup_endpoints_write(HAPAccessoryServerRef *server,
+                                             const HAPTLV8CharacteristicWriteRequest *req,
+                                             HAPTLVReaderRef *r, void *ctx) {
+    (void)server;
+    (void)ctx;
+    int svc_idx = service_index(req->service);
+    uint64_t owner = owner_for_session(req->session);
+    if (!owner)
+        return kHAPError_InvalidState;
+
+    // Parse request fields first before modifying state.
+    bool got_sid = false, got_addr = false, got_vsrtp = false, got_asrtp = false;
+    uint8_t sid[16];
+    struct sockaddr_in remote_v, remote_a;
+    srtp_params_t ctrl_v, ctrl_a;
+    for (;;) {
+        bool found = false;
+        HAPTLV tlv;
+        HAPError err = HAPTLVReaderGetNext(r, &found, &tlv);
+        if (err)
+            return kHAPError_InvalidData;
+        if (!found)
+            break;
+        const uint8_t *v = (const uint8_t *)tlv.value.bytes;
+        if (tlv.type == 0x01 && tlv.value.numBytes == 16) {
+            memcpy(sid, v, 16);
+            got_sid = true;
+        } else if (tlv.type == 0x03) {
+            got_addr = parse_controller_addr(v, tlv.value.numBytes, &remote_v, &remote_a);
+        } else if (tlv.type == 0x04) {
+            got_vsrtp = parse_srtp_params(v, tlv.value.numBytes, &ctrl_v);
+        } else if (tlv.type == 0x05) {
+            got_asrtp = parse_srtp_params(v, tlv.value.numBytes, &ctrl_a);
+        }
+    }
+
+    // If this service already has a non-playing stale pending setup, clean it up.
+    if (cam.pending[svc_idx].valid) {
+        if (cam.pending[svc_idx].slot && !cam.pending[svc_idx].slot->playing &&
+            cam.pending[svc_idx].owner == owner) {
+            (void)end_stream(&cam.pool, owner, cam.pending[svc_idx].session_id);
+        }
+        clear_pending(svc_idx);
+    }
+
+    pending_setup_t *p = &cam.pending[svc_idx];
+    p->valid = true;
+    p->owner = owner;
+    p->has_session_id = got_sid;
+    if (got_sid)
+        memcpy(p->session_id, sid, 16);
+
+    if (!got_sid || !got_addr || !got_vsrtp || !got_asrtp || !cam.active[svc_idx]) {
+        p->status = 2; // Error
+        return kHAPError_None;
+    }
+
+    if (current_streaming_status(svc_idx) != 0) {
+        p->status = 1; // Busy
+        return kHAPError_None;
+    }
+
+    HAPTime now = HAPPlatformClockGetCurrent();
+    stream_slot *slot = reserve(&cam.pool, owner, sid, now);
+    if (!slot) {
+        p->status = 1; // Busy
+        return kHAPError_None;
+    }
+
+    uint16_t vport = 0, aport = 0;
+    int vfd = open_udp_socket(&vport);
+    int afd = (vfd >= 0) ? open_udp_socket(&aport) : -1;
+    if (vfd < 0 || afd < 0) {
+        if (vfd >= 0) close(vfd);
+        if (afd >= 0) close(afd);
+        (void)end_stream(&cam.pool, owner, sid);
+        p->status = 2;
+        return kHAPError_None;
+    }
+
+    p->status = 0; // Success
+    p->slot = slot;
+    p->remote_video = remote_v;
+    p->remote_audio = remote_a;
+    p->video_fd = vfd;
+    p->audio_fd = afd;
+    p->local_video_port = vport;
+    p->local_audio_port = aport;
+    p->ctrl_video = ctrl_v;
+    p->ctrl_audio = ctrl_a;
+
+    // Generate fresh accessory SRTP keys, salts, and SSRCs matching requested crypto suite.
+    p->acc_video.suite = ctrl_v.suite;
+    p->acc_video.key_len = ctrl_v.key_len;
+    HAPPlatformRandomNumberFill(p->acc_video.key, p->acc_video.key_len);
+    HAPPlatformRandomNumberFill(p->acc_video.salt, 14);
+    p->acc_video_ssrc = random_nonzero_u32();
+
+    p->acc_audio.suite = ctrl_a.suite;
+    p->acc_audio.key_len = ctrl_a.key_len;
+    HAPPlatformRandomNumberFill(p->acc_audio.key, p->acc_audio.key_len);
+    HAPPlatformRandomNumberFill(p->acc_audio.salt, 14);
+    p->acc_audio_ssrc = random_nonzero_u32();
+
+    return kHAPError_None;
+}
+
+static HAPError handle_setup_endpoints_read(HAPAccessoryServerRef *server,
+                                            const HAPTLV8CharacteristicReadRequest *req,
+                                            HAPTLVWriterRef *w, void *ctx) {
+    (void)server;
+    (void)ctx;
+    int svc_idx = service_index(req->service);
+    pending_setup_t *p = &cam.pending[svc_idx];
+    uint64_t owner = owner_for_session(req->session);
+
+    if (!p->valid || p->owner != owner) {
+        return append_u8(w, 0x02, 2); // Status = Error
+    }
+    HAPError err = kHAPError_None;
+    if (p->has_session_id)
+        err = append_tlv(w, 0x01, p->session_id, 16);
+    if (!err) err = append_u8(w, 0x02, p->status);
+    if (err || p->status != 0)
+        return err;
+
+    char ip_str[INET_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET, &bind_ip, ip_str, sizeof ip_str))
+        return kHAPError_Unknown;
+
+    uint8_t addr_buf[64];
+    HAPTLVWriterRef aw;
+    HAPTLVWriterCreate(&aw, addr_buf, sizeof addr_buf);
+    err = append_u8(&aw, 0x01, 0x00); // IPv4
+    if (!err) err = append_tlv(&aw, 0x02, ip_str, strlen(ip_str));
+    if (!err) err = append_u16(&aw, 0x03, p->local_video_port);
+    if (!err) err = append_u16(&aw, 0x04, p->local_audio_port);
+    if (err) return err;
+    void *abytes = NULL;
+    size_t alen = 0;
+    HAPTLVWriterGetBuffer(&aw, &abytes, &alen);
+
+    err = append_tlv(w, 0x03, abytes, alen);
+    if (!err) err = encode_srtp_params(w, 0x04, &p->acc_video);
+    if (!err) err = encode_srtp_params(w, 0x05, &p->acc_audio);
+    if (!err) err = append_u32(w, 0x06, p->acc_video_ssrc);
+    if (!err) err = append_u32(w, 0x07, p->acc_audio_ssrc);
+    return err;
+}
+
+static void parse_selected_video_rtp(const uint8_t *bytes, size_t len,
+                                     uint8_t *pt, uint16_t *mtu, uint32_t *rtcp_ms) {
+    HAPTLVReaderRef r;
+    HAPTLVReaderCreate(&r, (void *)bytes, len);
+    for (;;) {
+        bool found = false;
+        HAPTLV tlv;
+        if (HAPTLVReaderGetNext(&r, &found, &tlv) != kHAPError_None || !found)
+            break;
+        if (tlv.type == 0x04) { // Video RTP Parameters
+            HAPTLVReaderRef rr;
+            HAPTLVReaderCreate(&rr, (void *)tlv.value.bytes, tlv.value.numBytes);
+            for (;;) {
+                bool rf = false;
+                HAPTLV rt;
+                if (HAPTLVReaderGetNext(&rr, &rf, &rt) != kHAPError_None || !rf)
+                    break;
+                const uint8_t *v = (const uint8_t *)rt.value.bytes;
+                if (rt.type == 0x01 && rt.value.numBytes == 1) {
+                    if (v[0] >= 96 && v[0] <= 127)
+                        *pt = v[0];
+                } else if (rt.type == 0x04 && rt.value.numBytes == 4) {
+                    uint32_t bits = read_le32(v);
+                    float sec = 0.5f;
+                    memcpy(&sec, &bits, sizeof sec);
+                    if (sec >= 0.5f && sec <= 10.0f)
+                        *rtcp_ms = (uint32_t)(sec * 1000.0f);
+                } else if (rt.type == 0x05 && rt.value.numBytes == 2) {
+                    uint16_t m = read_le16(v);
+                    if (m >= 256 && m <= PACKET_LIMIT - 20)
+                        *mtu = m;
+                }
+            }
+        }
+    }
+}
+
+static HAPError handle_selected_rtp_read(HAPAccessoryServerRef *server,
+                                         const HAPTLV8CharacteristicReadRequest *req,
+                                         HAPTLVWriterRef *w, void *ctx) {
+    (void)server;
+    (void)ctx;
+    int svc_idx = service_index(req->service);
+    if (cam.selected_len[svc_idx] == 0)
+        return kHAPError_None;
+    // Replay saved top-level TLVs
+    HAPTLVReaderRef r;
+    HAPTLVReaderCreate(&r, cam.selected_raw[svc_idx], cam.selected_len[svc_idx]);
+    for (;;) {
+        bool found = false;
+        HAPTLV tlv;
+        HAPError err = HAPTLVReaderGetNext(&r, &found, &tlv);
+        if (err || !found)
+            return err;
+        err = HAPTLVWriterAppend(w, &tlv);
+        if (err)
+            return err;
+    }
+}
+
+static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
+                                          const HAPTLV8CharacteristicWriteRequest *req,
+                                          HAPTLVReaderRef *r, void *ctx) {
+    (void)server;
+    (void)ctx;
+    int svc_idx = service_index(req->service);
+    uint64_t owner = owner_for_session(req->session);
+    if (!owner)
+        return kHAPError_InvalidState;
+
+    bool got_ctrl = false;
+    uint8_t sid[16];
+    bool got_sid = false;
+    uint8_t cmd = 0xff;
+    uint8_t video_pt = 99;
+    uint16_t video_mtu = 1378;
+    uint32_t rtcp_ms = 500;
+
+    // Save raw TLVs for subsequent reads if needed
+    HAPTLVWriterRef save_w;
+    HAPTLVWriterCreate(&save_w, cam.selected_raw[svc_idx], sizeof cam.selected_raw[svc_idx]);
+
+    for (;;) {
+        bool found = false;
+        HAPTLV tlv;
+        HAPError err = HAPTLVReaderGetNext(r, &found, &tlv);
+        if (err)
+            return kHAPError_InvalidData;
+        if (!found)
+            break;
+        (void)HAPTLVWriterAppend(&save_w, &tlv);
+        if (tlv.type == 0x01) { // Session Control
+            got_ctrl = true;
+            HAPTLVReaderRef cr;
+            HAPTLVReaderCreate(&cr, (void *)tlv.value.bytes, tlv.value.numBytes);
+            for (;;) {
+                bool cf = false;
+                HAPTLV ct;
+                if (HAPTLVReaderGetNext(&cr, &cf, &ct) != kHAPError_None)
+                    return kHAPError_InvalidData;
+                if (!cf)
+                    break;
+                if (ct.type == 0x01 && ct.value.numBytes == 16) {
+                    memcpy(sid, ct.value.bytes, 16);
+                    got_sid = true;
+                } else if (ct.type == 0x02 && ct.value.numBytes == 1) {
+                    cmd = ((const uint8_t *)ct.value.bytes)[0];
+                }
+            }
+        } else if (tlv.type == 0x02) { // Selected Video Parameters
+            parse_selected_video_rtp((const uint8_t *)tlv.value.bytes, tlv.value.numBytes,
+                                     &video_pt, &video_mtu, &rtcp_ms);
+        }
+    }
+
+    if (!got_ctrl || !got_sid || cmd > 4)
+        return kHAPError_InvalidData;
+
+    void *sbytes = NULL;
+    size_t slen = 0;
+    HAPTLVWriterGetBuffer(&save_w, &sbytes, &slen);
+
+    if (cmd == 0) { // END_SESSION
+        bool ended = end_stream(&cam.pool, owner, sid);
+        if (cam.pending[svc_idx].valid && cam.pending[svc_idx].owner == owner &&
+            memcmp(cam.pending[svc_idx].session_id, sid, 16) == 0) {
+            clear_pending(svc_idx);
+        }
+        cam.selected_len[svc_idx] = 0;
+        raise_streaming_status(svc_idx);
+        update_frame_timer();
+        return ended ? kHAPError_None : kHAPError_None; // idempotent end
+    }
+
+    if (cmd == 1) { // START_SESSION
+        pending_setup_t *p = &cam.pending[svc_idx];
+        if (!p->valid || p->status != 0 || p->owner != owner || !p->slot ||
+            memcmp(p->session_id, sid, 16) != 0) {
+            return kHAPError_InvalidState;
+        }
+        cam_transport_t *t = NULL;
+        for (int i = 0; i < 2; ++i) {
+            if (!cam.transports[i].in_use) {
+                t = &cam.transports[i];
+                break;
+            }
+        }
+        if (!t)
+            return kHAPError_OutOfResources;
+
+        HAPRawBufferZero(t, sizeof *t);
+        t->in_use = true;
+        t->svc_idx = svc_idx;
+        t->slot = p->slot;
+        t->video_fd = p->video_fd;
+        t->audio_fd = p->audio_fd;
+        t->remote_video = p->remote_video;
+        t->remote_audio = p->remote_audio;
+        t->local_video_ssrc = p->acc_video_ssrc;
+        t->rtcp_interval_ms = rtcp_ms;
+        t->next_rtcp_ms = HAPPlatformClockGetCurrent();
+
+        // Transfer fd ownership out of pending before any failure path
+        p->video_fd = -1;
+        p->audio_fd = -1;
+
+        if (!init_srtp_ctx(&t->tx_ctx, ssrc_any_outbound, &p->acc_video) ||
+            !init_srtp_ctx(&t->rx_ctx, ssrc_any_inbound, &p->ctrl_video)) {
+            release_transport(t);
+            clear_pending(svc_idx);
+            return kHAPError_Unknown;
+        }
+
+        // Zero raw SRTP keys in pending immediately once loaded into libsrtp
+        stream_slot *slot = p->slot;
+        clear_pending(svc_idx);
+
+        if (HAPPlatformFileHandleRegister(
+                &t->video_handle, t->video_fd,
+                (HAPPlatformFileHandleEvent){.isReadyForReading = true},
+                on_video_udp_readable, t) != kHAPError_None) {
+            release_transport(t);
+            return kHAPError_OutOfResources;
+        }
+
+        relay_client rc = {
+            .ssrc = t->local_video_ssrc,
+            .seq = 1,
+            .mtu = video_mtu,
+            .pt = video_pt,
+            .synced = false,
+        };
+        if (!activate(slot, owner, sid, HAPPlatformClockGetCurrent(), rc, t, release_transport)) {
+            release_transport(t);
+            return kHAPError_InvalidState;
+        }
+
+        cam.selected_len[svc_idx] = slen;
+        raise_streaming_status(svc_idx);
+        update_frame_timer();
+        return kHAPError_None;
+    }
+
+    // SUSPEND (2), RESUME (3), RECONFIGURE (4)
+    for (int i = 0; i < 2; ++i) {
+        stream_slot *s = &cam.pool.slots[i];
+        if (s->playing && s->owner == owner && memcmp(s->id, sid, 16) == 0 && s->transport) {
+            cam_transport_t *t = (cam_transport_t *)s->transport;
+            if (cmd == 2) {
+                t->suspended = true;
+            } else if (cmd == 3) {
+                t->suspended = false;
+                s->video.synced = false;
+            } else if (cmd == 4) {
+                s->video.mtu = video_mtu;
+                t->rtcp_interval_ms = rtcp_ms;
+            }
+            cam.selected_len[svc_idx] = slen;
+            return kHAPError_None;
+        }
+    }
+    return kHAPError_InvalidState;
+}
+
+static HAPError handle_active_read(HAPAccessoryServerRef *server,
+                                   const HAPUInt8CharacteristicReadRequest *req,
+                                   uint8_t *value, void *ctx) {
+    (void)server;
+    (void)ctx;
+    *value = cam.active[service_index(req->service)] ? 1 : 0;
+    return kHAPError_None;
+}
+
+static HAPError handle_active_write(HAPAccessoryServerRef *server,
+                                    const HAPUInt8CharacteristicWriteRequest *req,
+                                    uint8_t value, void *ctx) {
+    (void)ctx;
+    int svc_idx = service_index(req->service);
+    bool next = (value != 0);
+    if (cam.active[svc_idx] != next) {
+        cam.active[svc_idx] = next;
+        HAPAccessoryServerRaiseEvent(server, req->characteristic, req->service, req->accessory);
+        raise_streaming_status(svc_idx);
+    }
+    return kHAPError_None;
+}
+
+static HAPError handle_mic_mute_read(HAPAccessoryServerRef *server,
+                                     const HAPBoolCharacteristicReadRequest *req,
+                                     bool *value, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    *value = cam.mic_mute;
+    return kHAPError_None;
+}
+
+static HAPError handle_mic_mute_write(HAPAccessoryServerRef *server,
+                                      const HAPBoolCharacteristicWriteRequest *req,
+                                      bool value, void *ctx) {
+    (void)ctx;
+    if (cam.mic_mute != value) {
+        cam.mic_mute = value;
+        HAPAccessoryServerRaiseEvent(server, req->characteristic, req->service, req->accessory);
+    }
+    return kHAPError_None;
+}
+
+// ---- Attribute Database Definitions ----
+
+#define DEFINE_CAMERA_RTP_CHARS(N, BASE_IID) \
+static const HAPTLV8Characteristic camera##N##SupportedVideoChar = { \
+    .format = kHAPCharacteristicFormat_TLV8, \
+    .iid = BASE_IID + 1, \
+    .characteristicType = &kHAPCharacteristicType_SupportedVideoStreamConfiguration, \
+    .debugDescription = kHAPCharacteristicDebugDescription_SupportedVideoStreamConfiguration, \
+    .properties = { .readable = true }, \
+    .callbacks = { .handleRead = handle_supported_video_read } \
+}; \
+static const HAPTLV8Characteristic camera##N##SupportedAudioChar = { \
+    .format = kHAPCharacteristicFormat_TLV8, \
+    .iid = BASE_IID + 2, \
+    .characteristicType = &kHAPCharacteristicType_SupportedAudioStreamConfiguration, \
+    .debugDescription = kHAPCharacteristicDebugDescription_SupportedAudioStreamConfiguration, \
+    .properties = { .readable = true }, \
+    .callbacks = { .handleRead = handle_supported_audio_read } \
+}; \
+static const HAPTLV8Characteristic camera##N##SupportedRTPChar = { \
+    .format = kHAPCharacteristicFormat_TLV8, \
+    .iid = BASE_IID + 3, \
+    .characteristicType = &kHAPCharacteristicType_SupportedRTPConfiguration, \
+    .debugDescription = kHAPCharacteristicDebugDescription_SupportedRTPConfiguration, \
+    .properties = { .readable = true }, \
+    .callbacks = { .handleRead = handle_supported_rtp_read } \
+}; \
+static const HAPTLV8Characteristic camera##N##SelectedRTPChar = { \
+    .format = kHAPCharacteristicFormat_TLV8, \
+    .iid = BASE_IID + 4, \
+    .characteristicType = &kHAPCharacteristicType_SelectedRTPStreamConfiguration, \
+    .debugDescription = kHAPCharacteristicDebugDescription_SelectedRTPStreamConfiguration, \
+    .properties = { .readable = true, .writable = true }, \
+    .callbacks = { .handleRead = handle_selected_rtp_read, .handleWrite = handle_selected_rtp_write } \
+}; \
+static const HAPTLV8Characteristic camera##N##SetupEndpointsChar = { \
+    .format = kHAPCharacteristicFormat_TLV8, \
+    .iid = BASE_IID + 5, \
+    .characteristicType = &kHAPCharacteristicType_SetupEndpoints, \
+    .debugDescription = kHAPCharacteristicDebugDescription_SetupEndpoints, \
+    .properties = { .readable = true, .writable = true, .ip = { .supportsWriteResponse = true } }, \
+    .callbacks = { .handleRead = handle_setup_endpoints_read, .handleWrite = handle_setup_endpoints_write } \
+}; \
+static const HAPTLV8Characteristic camera##N##StreamingStatusChar = { \
+    .format = kHAPCharacteristicFormat_TLV8, \
+    .iid = BASE_IID + 6, \
+    .characteristicType = &kHAPCharacteristicType_StreamingStatus, \
+    .debugDescription = kHAPCharacteristicDebugDescription_StreamingStatus, \
+    .properties = { .readable = true, .supportsEventNotification = true }, \
+    .callbacks = { .handleRead = handle_streaming_status_read } \
+}; \
+static const HAPUInt8Characteristic camera##N##ActiveChar = { \
+    .format = kHAPCharacteristicFormat_UInt8, \
+    .iid = BASE_IID + 7, \
+    .characteristicType = &kHAPCharacteristicType_Active, \
+    .debugDescription = kHAPCharacteristicDebugDescription_Active, \
+    .properties = { .readable = true, .writable = true, .supportsEventNotification = true }, \
+    .constraints = { .minimumValue = 0, .maximumValue = 1, .stepValue = 1 }, \
+    .callbacks = { .handleRead = handle_active_read, .handleWrite = handle_active_write } \
+}; \
+static const HAPService cameraRTPService##N = { \
+    .iid = BASE_IID, \
+    .serviceType = &kHAPServiceType_CameraRTPStreamManagement, \
+    .debugDescription = kHAPServiceDebugDescription_CameraRTPStreamManagement, \
+    .properties = { .primaryService = (N == 0) }, \
+    .characteristics = (const HAPCharacteristic *const[]) { \
+        &camera##N##SupportedVideoChar, \
+        &camera##N##SupportedAudioChar, \
+        &camera##N##SupportedRTPChar, \
+        &camera##N##SelectedRTPChar, \
+        &camera##N##SetupEndpointsChar, \
+        &camera##N##StreamingStatusChar, \
+        &camera##N##ActiveChar, \
+        NULL \
+    } \
+};
+
+DEFINE_CAMERA_RTP_CHARS(0, kIID_CameraRTP0)
+DEFINE_CAMERA_RTP_CHARS(1, kIID_CameraRTP1)
+
+static const HAPBoolCharacteristic microphoneMuteChar = {
+    .format = kHAPCharacteristicFormat_Bool,
+    .iid = kIID_Microphone_Mute,
+    .characteristicType = &kHAPCharacteristicType_Mute,
+    .debugDescription = kHAPCharacteristicDebugDescription_Mute,
+    .properties = { .readable = true, .writable = true, .supportsEventNotification = true },
+    .callbacks = { .handleRead = handle_mic_mute_read, .handleWrite = handle_mic_mute_write }
+};
+
+static const HAPService microphoneService = {
+    .iid = kIID_Microphone,
+    .serviceType = &kHAPServiceType_Microphone,
+    .debugDescription = kHAPServiceDebugDescription_Microphone,
+    .characteristics = (const HAPCharacteristic *const[]) { &microphoneMuteChar, NULL }
+};
+
+static HAPAccessory cameraAccessory = {
+    .aid = 1,
+    .category = kHAPAccessoryCategory_IPCameras,
+    .name = "Nest Native Cam",
+    .manufacturer = "Native Lab",
+    .model = "A0005 Cam",
+    .serialNumber = native_serial,
+    .firmwareVersion = "1",
+    .hardwareVersion = "1",
+    .services = (const HAPService *const[]) {
+        &accessoryInformationService,
+        &hapProtocolInformationService,
+        &pairingService,
+        &cameraRTPService0,
+        &cameraRTPService1,
+        &microphoneService,
+        NULL
+    },
+    .callbacks = { .identify = handle_identify }
+};
+
+// ---- Session Lifecycle Callbacks ----
+
+static void handle_session_accept(HAPAccessoryServerRef *server, HAPSessionRef *session, void *ctx) {
+    (void)server;
+    (void)ctx;
+    for (size_t i = 0; i < 8; ++i) {
+        if (!session_map[i].session) {
+            session_map[i].session = session;
+            session_map[i].owner = next_owner_id++;
+            return;
+        }
+    }
+}
+
+static void handle_session_invalidate(HAPAccessoryServerRef *server, HAPSessionRef *session, void *ctx) {
+    (void)server;
+    (void)ctx;
+    uint64_t owner = 0;
+    for (size_t i = 0; i < 8; ++i) {
+        if (session_map[i].session == session) {
+            owner = session_map[i].owner;
+            session_map[i].session = NULL;
+            session_map[i].owner = 0;
+            break;
+        }
+    }
+    if (!owner)
+        return;
+    sweep(&cam.pool, owner, HAPPlatformClockGetCurrent());
+    for (int i = 0; i < 2; ++i) {
+        if (cam.pending[i].valid && cam.pending[i].owner == owner)
+            clear_pending(i);
+    }
+}
+
+// ---- ADK Main.c Application Hooks ----
+
+// Stubs referenced only by ADK Lightbulb DB.c (not used in cameraAccessory, dead-stripped at link time).
+HAPError IdentifyAccessory(HAPAccessoryServerRef *s, const HAPAccessoryIdentifyRequest *r, void *c) {
+    return handle_identify(s, r, c);
+}
+HAPError HandleLightBulbOnRead(HAPAccessoryServerRef *s, const HAPBoolCharacteristicReadRequest *r, bool *v, void *c) {
+    (void)s; (void)r; (void)c; *v = false; return kHAPError_None;
+}
+HAPError HandleLightBulbOnWrite(HAPAccessoryServerRef *s, const HAPBoolCharacteristicWriteRequest *r, bool v, void *c) {
+    (void)s; (void)r; (void)v; (void)c; return kHAPError_None;
+}
+
+void AppInitialize(HAPAccessoryServerOptions *opts, HAPPlatform *platform, HAPAccessoryServerCallbacks *cbs) {
+    (void)opts;
+    (void)platform;
+    cbs->handleSessionAccept = handle_session_accept;
+    cbs->handleSessionInvalidate = handle_session_invalidate;
+}
+
+void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyValueStore) {
+    memset(&cam, 0, sizeof cam);
+    cam.server = server;
+    cam.kv = keyValueStore;
+    cam.active[0] = true;
+    cam.active[1] = true;
+    for (int i = 0; i < 2; ++i) {
+        cam.pending[i].video_fd = -1;
+        cam.pending[i].audio_fd = -1;
+        cam.transports[i].video_fd = -1;
+        cam.transports[i].audio_fd = -1;
+    }
+    if (srtp_init() != srtp_err_status_ok) {
+        fputs("Native HAP camera stopped: srtp_init failed\n", stderr);
+        exit(1);
+    }
+    cam.srtp_ready = true;
+    (void)HAPPlatformTimerRegister(&cam.sweep_timer, HAPPlatformClockGetCurrent() + 1000, sweep_tick, NULL);
+}
+
+void AppAccessoryServerStart(void) {
+    HAPAccessoryServerStart(cam.server, &cameraAccessory);
+}
+
+void AccessoryServerHandleUpdatedState(HAPAccessoryServerRef *server, void *ctx) {
+    (void)server;
+    (void)ctx;
+}
+
+const HAPAccessory *AppGetAccessoryInfo(void) {
+    return &cameraAccessory;
+}
+
+void AppRelease(void) {
+    cam.stopping = true;
+    if (cam.frame_timer) {
+        HAPPlatformTimerDeregister(cam.frame_timer);
+        cam.frame_timer = 0;
+    }
+    if (cam.sweep_timer) {
+        HAPPlatformTimerDeregister(cam.sweep_timer);
+        cam.sweep_timer = 0;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (cam.pool.slots[i].owner)
+            sweep(&cam.pool, cam.pool.slots[i].owner, HAPPlatformClockGetCurrent());
+        clear_pending(i);
+    }
+    if (cam.srtp_ready) {
+        srtp_shutdown();
+        cam.srtp_ready = false;
+    }
+}
+
+void AppDeinitialize(void) {}
