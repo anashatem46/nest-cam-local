@@ -20,3 +20,12 @@ void rtsp_client_stop(void);
 
 // Full teardown and credential zeroing on process exit.
 void rtsp_client_shutdown(void);
+
+// Returns true when RTSP is actively playing and track3 speaker backchannel is ready.
+bool rtsp_client_speaker_ready(void);
+
+// Returns the negotiated TCP interleaved RTP channel for the speaker backchannel.
+uint8_t rtsp_client_speaker_channel(void);
+
+// Queue a complete RFC 2326 '$' interleaved speaker RTP frame non-blockingly.
+bool rtsp_client_send_speaker(const uint8_t *frame, size_t len);

@@ -4,7 +4,7 @@
 // - On-demand RFC 2617 HTTP Digest authenticated RTSP TCP interleaved ingest
 // - Zero-transcode H.264 video passthrough via relay.c + libsrtp
 // - Live in-process G.711 PCMU (8 kHz) -> fixed-point libopus (16 kHz) encoding + libsrtp
-// - Ignoring sendonly speaker backchannel track3
+// - Graceful 551 fallback when RTSP server has speaker backchannel disabled
 // - On-demand TEARDOWN + RTSP socket close + 0 UDP socket leaks across repeated sessions
 // - MotionSensor (0x85 / MotionDetected 0x22) transition handling via relay.c motion_parse()
 const assert = require('node:assert/strict');
@@ -94,6 +94,7 @@ function createMockRtspServer(user, pass) {
         activeSockets: 0,
         challenges: 0,
         authPassed: 0,
+        backchannelRejected: 0,
         setupTracks: [],
         plays: 0,
         teardowns: 0,
@@ -190,6 +191,14 @@ function createMockRtspServer(user, pass) {
                 };
                 const cseq = hdr('CSeq') || '1';
                 const auth = hdr('Authorization');
+                const reqHdr = hdr('Require');
+
+                if (reqHdr) {
+                    // Simulate nest_rtsp running without --speaker: reject backchannel with 551
+                    stats.backchannelRejected++;
+                    sock.write(`RTSP/1.0 551 Option Not Supported\r\nCSeq: ${cseq}\r\nUnsupported: ${reqHdr}\r\n\r\n`);
+                    continue;
+                }
 
                 if (method === 'OPTIONS') {
                     sock.write(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n`);
@@ -219,10 +228,6 @@ function createMockRtspServer(user, pass) {
                         'a=rtpmap:0 PCMU/8000',
                         'a=recvonly',
                         'a=control:track2',
-                        'm=audio 0 RTP/AVP 0',
-                        'a=rtpmap:0 PCMU/8000',
-                        'a=sendonly',
-                        'a=control:track3',
                         '',
                     ].join('\r\n');
                     sock.write(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nContent-Base: ${url}/\r\nContent-Type: application/sdp\r\nContent-Length: ${sdp.length}\r\n\r\n${sdp}`);
@@ -460,8 +465,9 @@ async function test() {
     }
 
     assert.equal(mock.stats.connections, 2, 'Expected exactly 2 on-demand RTSP connections');
+    assert.equal(mock.stats.backchannelRejected, 2, 'Expected 551 backchannel fallback on both sessions');
     assert(mock.stats.challenges >= 2 && mock.stats.authPassed >= 8, 'Expected RFC 2617 Digest challenges & auth');
-    assert(!mock.stats.setupTracks.includes('track3'), 'Must never SETUP sendonly speaker track3');
+    assert(!mock.stats.setupTracks.includes('track3'), 'Must not SETUP track3 after 551 fallback');
     assert.equal(mock.stats.teardowns, 2, 'Expected TEARDOWN on both stream stops');
 
     await client.close();

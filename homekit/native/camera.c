@@ -12,6 +12,7 @@
 #include "session.h"
 #include "snapshot_client.h"
 #include "srtp.h"
+#include "talkback.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -48,6 +49,10 @@
 #define kIID_MotionSensor                   ((uint64_t)0x0060)
 #define kIID_MotionSensor_Detected          ((uint64_t)0x0061)
 
+#define kIID_Speaker                        ((uint64_t)0x0070)
+#define kIID_Speaker_Mute                   ((uint64_t)0x0071)
+#define kIID_Speaker_Volume                 ((uint64_t)0x0072)
+
 // Camera characteristic UUIDs defined in ADK HAPCharacteristicTypes.c (omitted from public header).
 extern const HAPUUID kHAPCharacteristicType_SupportedVideoStreamConfiguration;
 extern const HAPUUID kHAPCharacteristicType_SupportedAudioStreamConfiguration;
@@ -56,6 +61,7 @@ extern const HAPUUID kHAPCharacteristicType_SelectedRTPStreamConfiguration;
 extern const HAPUUID kHAPCharacteristicType_SetupEndpoints;
 extern const HAPUUID kHAPCharacteristicType_StreamingStatus;
 extern const HAPUUID kHAPCharacteristicType_Mute;
+extern const HAPUUID kHAPCharacteristicType_Volume;
 extern const HAPUUID kHAPCharacteristicType_Active;
 
 #define kHAPCharacteristicDebugDescription_SupportedVideoStreamConfiguration "supported-video-stream-configuration"
@@ -65,11 +71,14 @@ extern const HAPUUID kHAPCharacteristicType_Active;
 #define kHAPCharacteristicDebugDescription_SetupEndpoints "setup-endpoints"
 #define kHAPCharacteristicDebugDescription_StreamingStatus "streaming-status"
 #define kHAPCharacteristicDebugDescription_Mute "mute"
+#ifndef kHAPCharacteristicDebugDescription_Volume
+#define kHAPCharacteristicDebugDescription_Volume "volume"
+#endif
 #ifndef kHAPCharacteristicDebugDescription_Active
 #define kHAPCharacteristicDebugDescription_Active "active"
 #endif
 
-// Reused core services from ADK DB.c (17 attributes) + 2*8 camera + 2 mic = 35.
+// Reused core services from ADK DB.c (17 attributes) + 2*8 camera + 2 mic + 2 motion + 3 speaker = 40.
 extern const HAPService accessoryInformationService;
 extern const HAPService hapProtocolInformationService;
 extern const HAPService pairingService;
@@ -77,12 +86,15 @@ extern const HAPService pairingService;
 static const HAPService cameraRTPService0;
 static const HAPService cameraRTPService1;
 static const HAPService microphoneService;
+static const HAPService speakerService;
 static const HAPService motionSensorService;
 static const HAPTLV8Characteristic camera0StreamingStatusChar;
 static const HAPTLV8Characteristic camera1StreamingStatusChar;
 static const HAPUInt8Characteristic camera0ActiveChar;
 static const HAPUInt8Characteristic camera1ActiveChar;
 static const HAPBoolCharacteristic microphoneMuteChar;
+static const HAPBoolCharacteristic speakerMuteChar;
+static const HAPUInt8Characteristic speakerVolumeChar;
 static const HAPBoolCharacteristic motionDetectedChar;
 
 static HAPAccessory cameraAccessory;
@@ -207,6 +219,10 @@ typedef struct {
     uint8_t audio_pack_sizes[2];
     uint8_t audio_pack_buf[600];
     size_t audio_pack_len;
+    talk_rtp talk;
+    HAPTime last_talk_ms;
+    int16_t talk_pcm8[TALK_FRAME_SAMPLES];
+    size_t talk_pcm8_len;
     bool suspended;
 } cam_transport_t;
 
@@ -215,6 +231,8 @@ static struct {
     HAPPlatformKeyValueStoreRef kv;
     bool active[2];
     bool mic_mute;
+    bool speaker_mute;
+    uint8_t speaker_volume;
     bool motion_detected;
     session_pool pool;
     pending_setup_t pending[2];
@@ -232,6 +250,7 @@ static struct {
     size_t nal_cursor;
     size_t opus_cursor;
     OpusEncoder *opus_enc;
+    OpusDecoder *opus_dec;
     int16_t pcm8_buf[160];
     size_t pcm8_len;
     int16_t pcm8_prev;
@@ -462,6 +481,29 @@ static void send_audio_opus_frame(cam_transport_t *t, const uint8_t *frame, size
     }
 }
 
+static uint8_t pcm16_to_ulaw(int16_t sample) {
+    const int bias = 0x84;
+    const int clip = 32635;
+    int sign = 0;
+    int mag = (int)sample;
+    if (mag < 0) {
+        sign = 0x80;
+        mag = -mag;
+    }
+    if (mag > clip)
+        mag = clip;
+    mag += bias;
+    int exp = 7;
+    for (int mask = 0x4000; (mag & mask) == 0 && exp > 0; --exp, mask >>= 1) {}
+    int mant = (mag >> (exp + 3)) & 0x0f;
+    return (uint8_t)~(sign | (exp << 4) | mant);
+}
+
+static bool rtsp_talk_sink(void *context, const uint8_t *packet, size_t len) {
+    (void)context;
+    return rtsp_client_send_speaker(packet, len);
+}
+
 static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEvent ev, void *ctx) {
     (void)h;
     if (!ev.isReadyForReading)
@@ -474,10 +516,97 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
         ssize_t n = recvfrom(t->audio_fd, buf, sizeof buf, MSG_DONTWAIT, NULL, NULL);
         if (n <= 0)
             break;
-        if (n >= 16 && (buf[0] & 0xc0) == 0x80 && buf[1] >= 192 && buf[1] <= 223) {
-            int len = (int)n;
-            if (srtp_unprotect_rtcp(t->audio_rx_ctx, buf, &len) == srtp_err_status_ok) {
-                (void)feedback(t->slot, t->slot->owner, HAPPlatformClockGetCurrent());
+        if (n < 12 || (buf[0] & 0xc0) != 0x80)
+            continue;
+        // RFC 5761 RTCP demux: PT 192..223 (SR=200, RR=201, SDES=202, BYE=203, APP=204)
+        if (buf[1] >= 192 && buf[1] <= 223) {
+            if (n >= 16) {
+                int len = (int)n;
+                if (srtp_unprotect_rtcp(t->audio_rx_ctx, buf, &len) == srtp_err_status_ok) {
+                    (void)feedback(t->slot, t->slot->owner, HAPPlatformClockGetCurrent());
+                }
+            }
+            continue;
+        }
+        // Authenticated inbound SRTP talkback audio (RFC 3711 HMAC-SHA1-80 = 10-byte tag)
+        if (n < 22)
+            continue;
+        int len = (int)n;
+        if (srtp_unprotect(t->audio_rx_ctx, buf, &len) != srtp_err_status_ok)
+            continue;
+        if ((buf[1] & 0x7f) != t->audio_pt)
+            continue;
+        size_t off = 12 + (size_t)(buf[0] & 0x0f) * 4;
+        if (off > (size_t)len)
+            continue;
+        if (buf[0] & 0x10) {
+            if (off + 4 > (size_t)len)
+                continue;
+            uint16_t ext_words = (uint16_t)(((uint16_t)buf[off + 2] << 8) | buf[off + 3]);
+            off += 4 + (size_t)ext_words * 4;
+            if (off > (size_t)len)
+                continue;
+        }
+        size_t rtp_end = (size_t)len;
+        if (buf[0] & 0x20) {
+            if (rtp_end == 0)
+                continue;
+            uint8_t pad = buf[rtp_end - 1];
+            if (pad == 0 || pad > rtp_end - off)
+                continue;
+            rtp_end -= pad;
+        }
+        if (off >= rtp_end)
+            continue;
+        if (t->suspended || !t->slot->playing || cam.speaker_mute || !cam.opus_dec ||
+            !rtsp_client_speaker_ready())
+            continue;
+
+        HAPTime now = HAPPlatformClockGetCurrent();
+        if (!t->slot->speaker) {
+            // Release stale speaker grant (>1000 ms idle) from another slot before acquiring.
+            for (int i = 0; i < 2; ++i) {
+                stream_slot *other = &cam.pool.slots[i];
+                if (other != t->slot && other->playing && other->speaker && other->transport) {
+                    cam_transport_t *ot = (cam_transport_t *)other->transport;
+                    if (now >= ot->last_talk_ms + 1000) {
+                        (void)talk(&cam.pool, other->owner, other->id, false);
+                        ot->talk.start = true;
+                        ot->talk_pcm8_len = 0;
+                    }
+                }
+            }
+            if (!talk(&cam.pool, t->slot->owner, t->slot->id, true))
+                continue;
+        }
+        if (t->last_talk_ms == 0 || now >= t->last_talk_ms + 400) {
+            t->talk.start = true;
+            t->talk_pcm8_len = 0;
+            opus_decoder_ctl(cam.opus_dec, OPUS_RESET_STATE);
+        }
+        t->last_talk_ms = now;
+
+        int16_t pcm8[960];
+        opus_int32 decoded = opus_decode(cam.opus_dec, buf + off, (opus_int32)(rtp_end - off),
+                                         pcm8, 960, 0);
+        if (decoded <= 0)
+            continue;
+        uint8_t ch = rtsp_client_speaker_channel();
+        for (opus_int32 k = 0; k < decoded; ++k) {
+            int16_t s = pcm8[k];
+            if (cam.speaker_volume == 0) {
+                s = 0;
+            } else if (cam.speaker_volume < 100) {
+                s = (int16_t)(((int32_t)s * (int32_t)cam.speaker_volume) / 100);
+            }
+            t->talk_pcm8[t->talk_pcm8_len++] = s;
+            if (t->talk_pcm8_len == TALK_FRAME_SAMPLES) {
+                uint8_t pcmu[TALK_FRAME_SAMPLES];
+                for (size_t j = 0; j < TALK_FRAME_SAMPLES; ++j)
+                    pcmu[j] = pcm16_to_ulaw(t->talk_pcm8[j]);
+                t->talk_pcm8_len = 0;
+                (void)talk_rtp_send(&t->talk, t->slot, t->slot->owner, now, ch,
+                                    pcmu, sizeof pcmu, rtsp_talk_sink, NULL);
             }
         }
     }
@@ -786,6 +915,18 @@ static void sweep_tick(HAPPlatformTimerRef timer, void *ctx) {
         return;
     HAPTime now = HAPPlatformClockGetCurrent();
     sweep(&cam.pool, 0, now);
+    // Release idle speaker grant after 1000 ms without inbound talkback packets
+    for (int i = 0; i < 2; ++i) {
+        stream_slot *s = &cam.pool.slots[i];
+        if (s->playing && s->speaker && s->transport) {
+            cam_transport_t *t = (cam_transport_t *)s->transport;
+            if (now >= t->last_talk_ms + 1000) {
+                (void)talk(&cam.pool, s->owner, s->id, false);
+                t->talk.start = true;
+                t->talk_pcm8_len = 0;
+            }
+        }
+    }
     // Clean up pending setups whose reservation timed out
     for (int i = 0; i < 2; ++i) {
         if (cam.pending[i].valid && cam.pending[i].slot && !cam.pending[i].slot->owner) {
@@ -1447,6 +1588,12 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
         t->audio_pt = audio_pt;
         t->audio_ptime = audio_ptime;
         t->audio_seq = 1;
+        t->talk.ssrc = random_nonzero_u32();
+        t->talk.sequence = (uint16_t)random_nonzero_u32();
+        t->talk.timestamp = random_nonzero_u32();
+        t->talk.start = true;
+        t->last_talk_ms = 0;
+        t->talk_pcm8_len = 0;
         t->rtcp_interval_ms = rtcp_ms;
         t->next_rtcp_ms = HAPPlatformClockGetCurrent();
         t->audio_rtcp_interval_ms = audio_rtcp_ms;
@@ -1506,6 +1653,10 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
             cam_transport_t *t = (cam_transport_t *)s->transport;
             if (cmd == 2) {
                 t->suspended = true;
+                if (s->speaker)
+                    (void)talk(&cam.pool, owner, sid, false);
+                t->talk.start = true;
+                t->talk_pcm8_len = 0;
             } else if (cmd == 3) {
                 t->suspended = false;
                 s->video.synced = false;
@@ -1559,6 +1710,61 @@ static HAPError handle_mic_mute_write(HAPAccessoryServerRef *server,
     (void)ctx;
     if (cam.mic_mute != value) {
         cam.mic_mute = value;
+        HAPAccessoryServerRaiseEvent(server, req->characteristic, req->service, req->accessory);
+    }
+    return kHAPError_None;
+}
+
+static HAPError handle_speaker_mute_read(HAPAccessoryServerRef *server,
+                                         const HAPBoolCharacteristicReadRequest *req,
+                                         bool *value, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    *value = cam.speaker_mute;
+    return kHAPError_None;
+}
+
+static HAPError handle_speaker_mute_write(HAPAccessoryServerRef *server,
+                                          const HAPBoolCharacteristicWriteRequest *req,
+                                          bool value, void *ctx) {
+    (void)ctx;
+    if (cam.speaker_mute != value) {
+        cam.speaker_mute = value;
+        if (value) {
+            for (int i = 0; i < 2; ++i) {
+                stream_slot *s = &cam.pool.slots[i];
+                if (s->playing && s->speaker)
+                    (void)talk(&cam.pool, s->owner, s->id, false);
+                if (cam.transports[i].in_use) {
+                    cam.transports[i].talk.start = true;
+                    cam.transports[i].talk_pcm8_len = 0;
+                }
+            }
+        }
+        HAPAccessoryServerRaiseEvent(server, req->characteristic, req->service, req->accessory);
+    }
+    return kHAPError_None;
+}
+
+static HAPError handle_speaker_volume_read(HAPAccessoryServerRef *server,
+                                           const HAPUInt8CharacteristicReadRequest *req,
+                                           uint8_t *value, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    *value = cam.speaker_volume;
+    return kHAPError_None;
+}
+
+static HAPError handle_speaker_volume_write(HAPAccessoryServerRef *server,
+                                            const HAPUInt8CharacteristicWriteRequest *req,
+                                            uint8_t value, void *ctx) {
+    (void)ctx;
+    if (value > 100)
+        value = 100;
+    if (cam.speaker_volume != value) {
+        cam.speaker_volume = value;
         HAPAccessoryServerRaiseEvent(server, req->characteristic, req->service, req->accessory);
     }
     return kHAPError_None;
@@ -1670,6 +1876,33 @@ static const HAPService microphoneService = {
     .characteristics = (const HAPCharacteristic *const[]) { &microphoneMuteChar, NULL }
 };
 
+static const HAPBoolCharacteristic speakerMuteChar = {
+    .format = kHAPCharacteristicFormat_Bool,
+    .iid = kIID_Speaker_Mute,
+    .characteristicType = &kHAPCharacteristicType_Mute,
+    .debugDescription = kHAPCharacteristicDebugDescription_Mute,
+    .properties = { .readable = true, .writable = true, .supportsEventNotification = true },
+    .callbacks = { .handleRead = handle_speaker_mute_read, .handleWrite = handle_speaker_mute_write }
+};
+
+static const HAPUInt8Characteristic speakerVolumeChar = {
+    .format = kHAPCharacteristicFormat_UInt8,
+    .iid = kIID_Speaker_Volume,
+    .characteristicType = &kHAPCharacteristicType_Volume,
+    .debugDescription = kHAPCharacteristicDebugDescription_Volume,
+    .properties = { .readable = true, .writable = true, .supportsEventNotification = true },
+    .units = kHAPCharacteristicUnits_Percentage,
+    .constraints = { .minimumValue = 0, .maximumValue = 100, .stepValue = 1 },
+    .callbacks = { .handleRead = handle_speaker_volume_read, .handleWrite = handle_speaker_volume_write }
+};
+
+static const HAPService speakerService = {
+    .iid = kIID_Speaker,
+    .serviceType = &kHAPServiceType_Speaker,
+    .debugDescription = kHAPServiceDebugDescription_Speaker,
+    .characteristics = (const HAPCharacteristic *const[]) { &speakerMuteChar, &speakerVolumeChar, NULL }
+};
+
 static const HAPBoolCharacteristic motionDetectedChar = {
     .format = kHAPCharacteristicFormat_Bool,
     .iid = kIID_MotionSensor_Detected,
@@ -1702,6 +1935,7 @@ static HAPAccessory cameraAccessory = {
         &cameraRTPService0,
         &cameraRTPService1,
         &microphoneService,
+        &speakerService,
         &motionSensorService,
         NULL
     },
@@ -1769,6 +2003,8 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
     cam.kv = keyValueStore;
     cam.active[0] = true;
     cam.active[1] = true;
+    cam.speaker_mute = false;
+    cam.speaker_volume = 100;
     for (int i = 0; i < 2; ++i) {
         cam.pending[i].video_fd = -1;
         cam.pending[i].audio_fd = -1;
@@ -1796,6 +2032,13 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
         opus_encoder_ctl(cam.opus_enc, OPUS_SET_COMPLEXITY(2));
         opus_encoder_ctl(cam.opus_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
         opus_encoder_ctl(cam.opus_enc, OPUS_SET_VBR(1));
+
+        oerr = 0;
+        cam.opus_dec = opus_decoder_create(8000, 1, &oerr);
+        if (!cam.opus_dec || oerr != OPUS_OK) {
+            fputs("Native HAP camera stopped: opus_decoder_create failed\n", stderr);
+            exit(1);
+        }
     }
     (void)HAPPlatformTimerRegister(&cam.sweep_timer, HAPPlatformClockGetCurrent() + 1000, sweep_tick, NULL);
     if (native_motion_file) {
@@ -1839,6 +2082,10 @@ void AppRelease(void) {
     if (cam.opus_enc) {
         opus_encoder_destroy(cam.opus_enc);
         cam.opus_enc = NULL;
+    }
+    if (cam.opus_dec) {
+        opus_decoder_destroy(cam.opus_dec);
+        cam.opus_dec = NULL;
     }
     for (int i = 0; i < 2; ++i) {
         if (cam.pool.slots[i].owner)

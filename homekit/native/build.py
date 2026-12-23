@@ -328,7 +328,7 @@ if not only_light:
         '#include "App.h"': '#include "App.h"\n#include "native.h"',
         'kHAPNetworkPort_Any': '51930',
         'kHAPIPSessionStorage_DefaultNumElements': '8',
-        'kAttributeCount': '37',
+        'kAttributeCount': '40',
         '    InitializePlatform();': '''    native_open(argc, argv);
     InitializePlatform();
     native_setup(&platform.keyValueStore);''',
@@ -608,6 +608,7 @@ static void post_resource(HAPIPSessionDescriptor* session) {
         (src / 'snapshot_client.c', 'snapshot_client.c.o', []),
         (media / 'relay.c', 'relay.c.o', []),
         (media / 'session.c', 'session.c.o', []),
+        (media / 'talkback.c', 'talkback.c.o', []),
         (aes_icm_mbedtls, 'srtp_aes_icm_mbedtls.c.o',
          ['-DHAVE_CONFIG_H', '-Wno-unused-function', '-I' + str(srtp / 'crypto/cipher')]),
         *[(srtp / f, 'srtp_' + Path(f).name + '.o', ['-DHAVE_CONFIG_H', '-Wno-unused-function'])

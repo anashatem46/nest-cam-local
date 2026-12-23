@@ -25,6 +25,7 @@ typedef enum {
     RTSP_DESCRIBE,
     RTSP_SETUP_VIDEO,
     RTSP_SETUP_AUDIO,
+    RTSP_SETUP_SPEAKER,
     RTSP_PLAY,
     RTSP_PLAYING,
 } rtsp_state_t;
@@ -50,6 +51,7 @@ static struct {
     rtsp_state_t state;
     uint32_t cseq;
     bool auth_tried;
+    bool backchannel_req;
     char realm[128];
     char nonce[128];
     char qop[32];
@@ -57,9 +59,13 @@ static struct {
     char session[96];
     char video_url[256];
     char audio_url[256];
+    char speaker_url[256];
     bool has_audio;
+    bool has_speaker;
+    bool speaker_ready;
+    uint8_t speaker_chan;
 
-    uint8_t tx_buf[2048];
+    uint8_t tx_buf[8192];
     size_t tx_len;
     size_t tx_off;
 
@@ -221,25 +227,74 @@ static void build_digest_header(const char *method, const char *uri, char *out, 
     HAPRawBufferZero(ha1, sizeof ha1);
 }
 
+static void tx_compact(void) {
+    if (rc.tx_off == 0)
+        return;
+    if (rc.tx_off >= rc.tx_len) {
+        rc.tx_off = 0;
+        rc.tx_len = 0;
+        return;
+    }
+    size_t rem = rc.tx_len - rc.tx_off;
+    memmove(rc.tx_buf, rc.tx_buf + rc.tx_off, rem);
+    rc.tx_len = rem;
+    rc.tx_off = 0;
+}
+
+static bool tx_append(const uint8_t *data, size_t len) {
+    if (rc.fd < 0 || !data || len == 0)
+        return false;
+    if (rc.tx_len + len > sizeof rc.tx_buf)
+        tx_compact();
+    if (rc.tx_len + len > sizeof rc.tx_buf)
+        return false;
+    memcpy(rc.tx_buf + rc.tx_len, data, len);
+    rc.tx_len += len;
+    if (rc.state != RTSP_CONNECTING) {
+        while (rc.tx_off < rc.tx_len) {
+            ssize_t n = send(rc.fd, rc.tx_buf + rc.tx_off, rc.tx_len - rc.tx_off, MSG_DONTWAIT);
+            if (n > 0) {
+                rc.tx_off += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                close_socket();
+                schedule_retry();
+                return false;
+            }
+        }
+        if (rc.tx_off >= rc.tx_len) {
+            rc.tx_off = 0;
+            rc.tx_len = 0;
+        }
+    }
+    update_socket_interests();
+    return true;
+}
+
 static bool queue_request(const char *method, const char *uri, const char *extra_hdrs) {
     char auth[640];
     build_digest_header(method, uri, auth, sizeof auth);
     char sess[128] = "";
     if (rc.session[0])
         snprintf(sess, sizeof sess, "Session: %s\r\n", rc.session);
-    int n = snprintf((char *)rc.tx_buf, sizeof rc.tx_buf,
+    char req[1536];
+    int n = snprintf(req, sizeof req,
                      "%s %s RTSP/1.0\r\n"
                      "CSeq: %u\r\n"
                      "User-Agent: NestNativeHAP/1.0\r\n"
                      "%s%s%s\r\n",
                      method, uri, ++rc.cseq, auth, sess, extra_hdrs ? extra_hdrs : "");
     HAPRawBufferZero(auth, sizeof auth);
-    if (n <= 0 || (size_t)n >= sizeof rc.tx_buf)
+    if (n <= 0 || (size_t)n >= sizeof req) {
+        HAPRawBufferZero(req, sizeof req);
         return false;
-    rc.tx_len = (size_t)n;
-    rc.tx_off = 0;
-    update_socket_interests();
-    return true;
+    }
+    bool ok = tx_append((const uint8_t *)req, (size_t)n);
+    HAPRawBufferZero(req, sizeof req);
+    return ok;
 }
 
 static void base_url(char *out, size_t cap) {
@@ -250,7 +305,10 @@ static void send_describe(void) {
     char uri[256];
     base_url(uri, sizeof uri);
     rc.state = RTSP_DESCRIBE;
-    if (!queue_request("DESCRIBE", uri, "Accept: application/sdp\r\n")) {
+    const char *hdrs = rc.backchannel_req
+                           ? "Accept: application/sdp\r\nRequire: www.onvif.org/ver20/backchannel\r\n"
+                           : "Accept: application/sdp\r\n";
+    if (!queue_request("DESCRIBE", uri, hdrs)) {
         close_socket();
         schedule_retry();
     }
@@ -267,6 +325,14 @@ static void send_setup_video(void) {
 static void send_setup_audio(void) {
     rc.state = RTSP_SETUP_AUDIO;
     if (!queue_request("SETUP", rc.audio_url, "Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n")) {
+        close_socket();
+        schedule_retry();
+    }
+}
+
+static void send_setup_speaker(void) {
+    rc.state = RTSP_SETUP_SPEAKER;
+    if (!queue_request("SETUP", rc.speaker_url, "Transport: RTP/AVP/TCP;unicast;interleaved=4-5\r\n")) {
         close_socket();
         schedule_retry();
     }
@@ -290,7 +356,7 @@ static void keepalive_tick(HAPPlatformTimerRef t, void *ctx) {
         return;
     char uri[256];
     base_url(uri, sizeof uri);
-    if (rc.tx_off == rc.tx_len)
+    if (sizeof rc.tx_buf - (rc.tx_len - rc.tx_off) >= 1536)
         (void)queue_request("OPTIONS", uri, "");
     (void)HAPPlatformTimerRegister(&rc.keepalive_timer, HAPPlatformClockGetCurrent() + 25000,
                                    keepalive_tick, NULL);
@@ -351,6 +417,19 @@ static void resolve_track_url(const char *content_base, const char *ctrl, char *
     }
 }
 
+static void flush_sdp_audio_section(bool audio_pcmu, bool audio_sendonly,
+                                    const char *audio_ctrl, const char *content_base) {
+    if (!audio_pcmu || !audio_ctrl[0])
+        return;
+    if (!audio_sendonly && !rc.has_audio) {
+        resolve_track_url(content_base, audio_ctrl, rc.audio_url, sizeof rc.audio_url);
+        rc.has_audio = true;
+    } else if (audio_sendonly && !rc.has_speaker) {
+        resolve_track_url(content_base, audio_ctrl, rc.speaker_url, sizeof rc.speaker_url);
+        rc.has_speaker = true;
+    }
+}
+
 static bool parse_sdp(const char *sdp, size_t sdp_len, const char *content_base) {
     char copy[4097];
     size_t clen = sdp_len < sizeof copy - 1 ? sdp_len : sizeof copy - 1;
@@ -359,7 +438,11 @@ static bool parse_sdp(const char *sdp, size_t sdp_len, const char *content_base)
 
     rc.video_url[0] = '\0';
     rc.audio_url[0] = '\0';
+    rc.speaker_url[0] = '\0';
     rc.has_audio = false;
+    rc.has_speaker = false;
+    rc.speaker_ready = false;
+    rc.speaker_chan = 4;
 
     int section = 0; // 0=session, 1=video, 2=audio
     bool audio_pcmu = false;
@@ -372,17 +455,12 @@ static bool parse_sdp(const char *sdp, size_t sdp_len, const char *content_base)
         if (nl) *nl = '\0';
         trim_crlf(p);
         if (strncmp(p, "m=video ", 8) == 0) {
-            // Flush prior audio section if any
-            if (section == 2 && audio_pcmu && !audio_sendonly && audio_ctrl[0] && !rc.has_audio) {
-                resolve_track_url(content_base, audio_ctrl, rc.audio_url, sizeof rc.audio_url);
-                rc.has_audio = true;
-            }
+            if (section == 2)
+                flush_sdp_audio_section(audio_pcmu, audio_sendonly, audio_ctrl, content_base);
             section = 1;
         } else if (strncmp(p, "m=audio ", 8) == 0) {
-            if (section == 2 && audio_pcmu && !audio_sendonly && audio_ctrl[0] && !rc.has_audio) {
-                resolve_track_url(content_base, audio_ctrl, rc.audio_url, sizeof rc.audio_url);
-                rc.has_audio = true;
-            }
+            if (section == 2)
+                flush_sdp_audio_section(audio_pcmu, audio_sendonly, audio_ctrl, content_base);
             section = 2;
             audio_pcmu = (strstr(p, " 0") != NULL);
             audio_sendonly = false;
@@ -400,10 +478,8 @@ static bool parse_sdp(const char *sdp, size_t sdp_len, const char *content_base)
         if (!nl) break;
         p = nl + 1;
     }
-    if (section == 2 && audio_pcmu && !audio_sendonly && audio_ctrl[0] && !rc.has_audio) {
-        resolve_track_url(content_base, audio_ctrl, rc.audio_url, sizeof rc.audio_url);
-        rc.has_audio = true;
-    }
+    if (section == 2)
+        flush_sdp_audio_section(audio_pcmu, audio_sendonly, audio_ctrl, content_base);
     return rc.video_url[0] != '\0';
 }
 
@@ -423,6 +499,14 @@ static bool handle_rtsp_response(const char *hdrs, size_t hdr_len, const char *b
 
     if (rc.state == RTSP_PLAYING) {
         // Response to keepalive OPTIONS; ignore
+        return true;
+    }
+
+    if (status == 551 && rc.state == RTSP_DESCRIBE && rc.backchannel_req) {
+        // Server does not support ONVIF backchannel (e.g., --speaker disabled); fall back to 1-way.
+        rc.backchannel_req = false;
+        rc.auth_tried = false;
+        send_describe();
         return true;
     }
 
@@ -463,16 +547,27 @@ static bool handle_rtsp_response(const char *hdrs, size_t hdr_len, const char *b
         if (rc.state == RTSP_DESCRIBE) send_describe();
         else if (rc.state == RTSP_SETUP_VIDEO) send_setup_video();
         else if (rc.state == RTSP_SETUP_AUDIO) send_setup_audio();
+        else if (rc.state == RTSP_SETUP_SPEAKER) send_setup_speaker();
         else if (rc.state == RTSP_PLAY) send_play();
         return true;
     }
 
-    if (status != 200)
+    if (status != 200) {
+        if (rc.state == RTSP_SETUP_SPEAKER) {
+            // Speaker backchannel SETUP rejected; keep 1-way video + mic active.
+            rc.has_speaker = false;
+            rc.speaker_ready = false;
+            rc.auth_tried = false;
+            send_play();
+            return true;
+        }
         return false;
+    }
     rc.auth_tried = false;
 
-    // Extract Session and Content-Base headers if present
+    // Extract Session, Content-Base, and Transport headers if present
     char content_base[256] = "";
+    char transport_hdr[256] = "";
     const char *p = hdrs;
     const char *end = hdrs + hdr_len;
     while (p < end) {
@@ -496,6 +591,10 @@ static bool handle_rtsp_response(const char *hdrs, size_t hdr_len, const char *b
             const char *v = line + 13;
             while (*v == ' ' || *v == '\t') ++v;
             snprintf(content_base, sizeof content_base, "%s", v);
+        } else if (strncasecmp(line, "Transport:", 10) == 0) {
+            const char *v = line + 10;
+            while (*v == ' ' || *v == '\t') ++v;
+            snprintf(transport_hdr, sizeof transport_hdr, "%s", v);
         }
         if (!nl) break;
         p = nl + 1;
@@ -510,9 +609,23 @@ static bool handle_rtsp_response(const char *hdrs, size_t hdr_len, const char *b
             return false;
         if (rc.has_audio)
             send_setup_audio();
+        else if (rc.has_speaker)
+            send_setup_speaker();
         else
             send_play();
     } else if (rc.state == RTSP_SETUP_AUDIO) {
+        if (rc.has_speaker)
+            send_setup_speaker();
+        else
+            send_play();
+    } else if (rc.state == RTSP_SETUP_SPEAKER) {
+        int ch0 = 4, ch1 = 5;
+        const char *iv = find_ci(transport_hdr, "interleaved=");
+        if (iv && sscanf(iv + 12, "%d-%d", &ch0, &ch1) == 2 &&
+            ch0 >= 0 && ch0 <= 255 && ch1 >= 0 && ch1 <= 255 && ch0 != ch1) {
+            rc.speaker_chan = (uint8_t)ch0;
+        }
+        rc.speaker_ready = true;
         send_play();
     } else if (rc.state == RTSP_PLAY) {
         rc.state = RTSP_PLAYING;
@@ -611,6 +724,10 @@ static void close_socket(void) {
     rc.rx_len = 0;
     rc.session[0] = '\0';
     rc.nonce[0] = rc.realm[0] = rc.qop[0] = '\0';
+    rc.speaker_url[0] = '\0';
+    rc.has_speaker = false;
+    rc.speaker_ready = false;
+    rc.speaker_chan = 4;
     rc.auth_tried = false;
     rc.nc = 0;
 }
@@ -650,15 +767,25 @@ static void on_socket_event(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEve
     }
 
     if (ev.isReadyForWriting && rc.tx_off < rc.tx_len) {
-        ssize_t n = send(rc.fd, rc.tx_buf + rc.tx_off, rc.tx_len - rc.tx_off, MSG_DONTWAIT);
-        if (n > 0) {
-            rc.tx_off += (size_t)n;
-            update_socket_interests();
-        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            close_socket();
-            schedule_retry();
-            return;
+        while (rc.tx_off < rc.tx_len) {
+            ssize_t n = send(rc.fd, rc.tx_buf + rc.tx_off, rc.tx_len - rc.tx_off, MSG_DONTWAIT);
+            if (n > 0) {
+                rc.tx_off += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                close_socket();
+                schedule_retry();
+                return;
+            }
         }
+        if (rc.tx_off >= rc.tx_len) {
+            rc.tx_off = 0;
+            rc.tx_len = 0;
+        }
+        update_socket_interests();
     }
 
     if (ev.isReadyForReading && rc.fd >= 0) {
@@ -722,6 +849,9 @@ static void start_connect(void) {
         return;
     }
     rc.fd = fd;
+    rc.backchannel_req = true;
+    rc.speaker_ready = false;
+    rc.speaker_chan = 4;
     rc.state = (r == 0) ? RTSP_DESCRIBE : RTSP_CONNECTING;
     if (HAPPlatformFileHandleRegister(
             &rc.fh, rc.fd,
@@ -751,8 +881,8 @@ void rtsp_client_stop(void) {
         HAPPlatformTimerDeregister(rc.retry_timer);
         rc.retry_timer = 0;
     }
-    if (rc.fd >= 0 && rc.session[0]) {
-        // Best-effort non-blocking TEARDOWN before closing socket
+    if (rc.fd >= 0 && rc.session[0] && rc.tx_off == rc.tx_len) {
+        // Best-effort non-blocking TEARDOWN before closing socket (only when wire boundary is clean)
         char uri[256], auth[640], msg[1024];
         base_url(uri, sizeof uri);
         build_digest_header("TEARDOWN", uri, auth, sizeof auth);
@@ -760,8 +890,16 @@ void rtsp_client_stop(void) {
                          "TEARDOWN %s RTSP/1.0\r\nCSeq: %u\r\n%sSession: %s\r\n\r\n",
                          uri, ++rc.cseq, auth, rc.session);
         HAPRawBufferZero(auth, sizeof auth);
-        if (n > 0 && (size_t)n < sizeof msg)
+        if (n > 0 && (size_t)n < sizeof msg) {
             (void)send(rc.fd, msg, (size_t)n, MSG_DONTWAIT);
+            (void)shutdown(rc.fd, SHUT_WR);
+            // Drain unread incoming RTP bytes non-blockingly so Linux close() sends FIN, not RST.
+            uint8_t drain[1024];
+            for (int i = 0; i < 64; ++i) {
+                if (recv(rc.fd, drain, sizeof drain, MSG_DONTWAIT) <= 0)
+                    break;
+            }
+        }
     }
     close_socket();
 }
@@ -770,4 +908,18 @@ void rtsp_client_shutdown(void) {
     rtsp_client_stop();
     HAPRawBufferZero(&rc, sizeof rc);
     rc.fd = -1;
+}
+
+bool rtsp_client_speaker_ready(void) {
+    return rc.configured && rc.fd >= 0 && rc.state == RTSP_PLAYING && rc.speaker_ready;
+}
+
+uint8_t rtsp_client_speaker_channel(void) {
+    return rc.speaker_chan;
+}
+
+bool rtsp_client_send_speaker(const uint8_t *frame, size_t len) {
+    if (!rtsp_client_speaker_ready() || !frame || len < 4 || frame[0] != '$')
+        return false;
+    return tx_append(frame, len);
 }
