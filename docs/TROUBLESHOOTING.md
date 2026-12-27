@@ -157,9 +157,9 @@ If you are running an older `local_start.sh`, add those lines to `/mnt/dropcam/c
 `local_start.sh` also configures sensible WM8974 mixer defaults (`MIC_ALC=on`, `MIC_BOOST=on`, `MIC_GAIN=32`, `SPEAKER_PCM=255`, `SPEAKER_VOL=57`). To tune gain live over SSH:
 
 ```sh
-amixer sset 'ALC Enable Switch' off
+amixer sset 'ALC Enable' off
 amixer sset 'Capture Boost(+20dB)' off
-amixer sset 'Capture PGA Volume' 32    # 0..63 (16 = 0 dB, 32 = +12 dB, 40 = +18 dB)
+amixer sset 'Capture PGA' 32           # 0..63 (16 = 0 dB, 32 = +12 dB, 40 = +18 dB)
 amixer sset 'PCM' 255                  # speaker digital level (stock boot is 215 / -20 dB)
 amixer sset 'Speaker' 57               # speaker analog level (stock boot is 37 / -20 dB)
 ```
