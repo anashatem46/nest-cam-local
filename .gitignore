@@ -56,3 +56,17 @@ HANDOVER.md
 AGY_HANDOVER.md
 SECURITY_AUDIT.md
 CODEX_*.md
+
+# Native accessory state and installer outputs
+.nest-native-*/
+.nest-native-*.conf
+.nest-homekit-qr-*/
+.homekit-backup/
+.hk-stage.*/
+*-pairing.txt
+drbg.seed
+drbg.seed.*
+homekit.conf
+rtsp-args.conf
+homekit/state/
+homekit/local.conf
