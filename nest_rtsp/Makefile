@@ -4,8 +4,11 @@ CFLAGS := -std=gnu99 -march=armv6 -mfloat-abi=soft -D_TIME_BITS=32 -D_FILE_OFFSE
 
 all: nest_rtsp
 
-nest_rtsp.o: nest_rtsp.c nest_audio.h nest_motion.h nv12_jpeg.h
+nest_rtsp.o: nest_rtsp.c nest_audio.h nest_motion.h nest_abr.h nv12_jpeg.h
 	$(CC) $(CFLAGS) -c nest_rtsp.c -o nest_rtsp.o
+
+nest_abr.o: nest_abr.c nest_abr.h
+	$(CC) $(CFLAGS) -c nest_abr.c -o nest_abr.o
 
 nest_audio.o: nest_audio.c nest_audio.h
 	$(CC) $(CFLAGS) -c nest_audio.c -o nest_audio.o
@@ -13,11 +16,11 @@ nest_audio.o: nest_audio.c nest_audio.h
 nest_motion.o: nest_motion.c nest_motion.h
 	$(CC) $(CFLAGS) -c nest_motion.c -o nest_motion.o
 
-nest_rtsp: nest_rtsp.o nest_audio.o nest_motion.o
+nest_rtsp: nest_rtsp.o nest_audio.o nest_motion.o nest_abr.o
 	$(CC) -march=armv6 -mfloat-abi=soft -nostdlib \
 	  -Wl,-dynamic-linker,/lib/ld-linux.so.3 \
 	  /usr/arm-linux-gnueabi/lib/crt1.o /usr/arm-linux-gnueabi/lib/crti.o \
-	  nest_rtsp.o nest_audio.o nest_motion.o \
+	  nest_rtsp.o nest_audio.o nest_motion.o nest_abr.o \
 	  -Wl,-rpath-link,$(ROOTFS)/lib:$(ROOTFS)/usr/lib \
 	  $(ROOTFS)/usr/lib/libasound.so.2.0.0 \
 	  $(ROOTFS)/lib/libc-2.13.so $(ROOTFS)/lib/ld-2.13.so -lgcc \
@@ -26,4 +29,4 @@ nest_rtsp: nest_rtsp.o nest_audio.o nest_motion.o
 	arm-linux-gnueabi-strip nest_rtsp
 
 clean:
-	rm -f nest_rtsp nest_rtsp.o nest_audio.o nest_motion.o
+	rm -f nest_rtsp nest_rtsp.o nest_audio.o nest_motion.o nest_abr.o

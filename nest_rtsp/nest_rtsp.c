@@ -47,6 +47,7 @@ static const char *ci_strstr(const char *haystack, const char *needle) {
 #include "nv12_jpeg.h"
 #include "nest_audio.h"
 #include "nest_motion.h"
+#include "nest_abr.h"
 
 /* ---- Ambarella A5s IAV IOCTLs (verified against NestCamOutdoor iav.ko) ---- */
 #define IAV_IOC_GET_STATE                       0x80047652
@@ -483,6 +484,8 @@ typedef struct {
     unsigned skipped_frames;
     bool had_skip;
     bool closing;
+    uint32_t hk_req_kbps;
+    nest_hk_mode_t hk_mode;
     rtsp_track_t tracks[TRACK_COUNT];
 } rtsp_client_t;
 
@@ -1075,13 +1078,24 @@ static void handle_rtsp_request(rtsp_client_t *c, const char *req, int iav_fd) {
         if (!c->session[0]) {
             rlen = rtsp_error(resp, sizeof(resp), cseq, "455 Method Not Valid in This State");
         } else {
+            if (c->address.s_addr == htonl(INADDR_LOOPBACK)) {
+                if (rtsp_header(req, "X-HomeKit-Bitrate", field, sizeof(field))) {
+                    uint32_t hint = nest_abr_parse_hk_hint_kbps(field);
+                    if (hint > 0) c->hk_req_kbps = hint;
+                }
+                if (rtsp_header(req, "X-HomeKit-Mode", field, sizeof(field))) {
+                    nest_hk_mode_t mode = nest_abr_parse_hk_mode(field);
+                    if (mode != NEST_HK_MODE_NONE) c->hk_mode = mode;
+                }
+            }
             c->playing = true;
             c->wait_idr = c->tracks[TRACK_VIDEO].setup;
             if (c->wait_idr) ioctl(iav_fd, IAV_IOC_FORCE_IDR_EX, 1);
-            rtsp_log("[rtsp] PLAY %s fd=%d tcp=%d video=%d mic=%d spk=%d",
+            rtsp_log("[rtsp] PLAY %s fd=%d tcp=%d video=%d mic=%d spk=%d hk_vbr=%u hk_mode=%s",
                      inet_ntoa(c->address), c->fd, c->tracks[TRACK_VIDEO].use_tcp ? 1 : 0,
                      c->tracks[TRACK_VIDEO].setup, c->tracks[TRACK_MIC].setup,
-                     c->tracks[TRACK_SPEAKER].setup);
+                     c->tracks[TRACK_SPEAKER].setup, c->hk_req_kbps,
+                     nest_abr_hk_mode_name(c->hk_mode));
             rlen = snprintf(resp, sizeof(resp),
                 "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: %s\r\nRange: npt=0.000-\r\n\r\n",
                 cseq, c->session);
@@ -1096,7 +1110,20 @@ static void handle_rtsp_request(rtsp_client_t *c, const char *req, int iav_fd) {
         else client_close(c);
         return;
     } else if (strcmp(method, "GET_PARAMETER") == 0 || strcmp(method, "SET_PARAMETER") == 0) {
-        rtsp_log("[rtsp] %s %s fd=%d", method, inet_ntoa(c->address), c->fd);
+        if (strcmp(method, "SET_PARAMETER") == 0 &&
+            c->address.s_addr == htonl(INADDR_LOOPBACK)) {
+            if (rtsp_header(req, "X-HomeKit-Bitrate", field, sizeof(field))) {
+                uint32_t hint = nest_abr_parse_hk_hint_kbps(field);
+                if (hint > 0) c->hk_req_kbps = hint;
+            }
+            if (rtsp_header(req, "X-HomeKit-Mode", field, sizeof(field))) {
+                nest_hk_mode_t mode = nest_abr_parse_hk_mode(field);
+                if (mode != NEST_HK_MODE_NONE) c->hk_mode = mode;
+            }
+        }
+        rtsp_log("[rtsp] %s %s fd=%d hk_vbr=%u hk_mode=%s",
+                 method, inet_ntoa(c->address), c->fd, c->hk_req_kbps,
+                 nest_abr_hk_mode_name(c->hk_mode));
         rlen = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: %d\r\n%s%s%s\r\n",
             cseq, c->session[0] ? "Session: " : "", c->session, c->session[0] ? "\r\n" : "");
     } else {
@@ -2236,124 +2263,66 @@ static void sample_preview(int fd, ae_state_t *ae, nv_state_t *nv,
     }
 }
 
-/* ---- Adaptive Bitrate (AIMD over live TCP send-queue pressure) ---- */
-typedef struct {
-    bool     enabled;
-    uint32_t min_bitrate;
-    uint32_t max_bitrate;
-    uint32_t cur_bitrate;
-    uint32_t last_tick_ms;
-    uint32_t last_drop_ms;
-    uint32_t hold_until_ms;
-    int      high_ticks;
-    int      mild_ticks;
-    int      clean_ticks;
-} abr_state_t;
-
+/* ---- Adaptive Bitrate (delegated to nest_abr.c for shared encoder + optional standalone HomeKit cap) ---- */
 static bool set_encoder_bitrate(int iav_fd, uint32_t bitrate) {
     uint32_t br[5] = { 1, 0, bitrate, bitrate / 4, bitrate };
     return ioctl(iav_fd, IAV_IOC_SET_BITRATE_EX, br) >= 0;
 }
 
-static void abr_update(int iav_fd, abr_state_t *abr, uint32_t now) {
-    if (!abr->enabled || abr->max_bitrate <= abr->min_bitrate) return;
-    if (abr->last_tick_ms && (now - abr->last_tick_ms) < 500u) return;
-    abr->last_tick_ms = now;
+static void abr_update(int iav_fd, nest_abr_t *abr, uint32_t now) {
+    if (abr->last_tick_ms && (uint32_t)(now - abr->last_tick_ms) < 500u) return;
 
-    bool any_tcp_playing = false;
-    bool any_skipped = false;
-    size_t max_queued = 0;
+    nest_abr_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
 
     for (int i = 0; i < MAX_CLIENTS; i++) {
         rtsp_client_t *c = &g_clients[i];
-        if (c->fd < 0 || !c->playing || !c->tracks[TRACK_VIDEO].setup || !c->tracks[TRACK_VIDEO].use_tcp)
+        if (c->fd < 0 || !c->playing || !c->tracks[TRACK_VIDEO].setup)
             continue;
-        any_tcp_playing = true;
+        bool is_loop = (c->address.s_addr == htonl(INADDR_LOOPBACK));
+        if (is_loop) {
+            obs.loop_playing++;
+            if (c->hk_req_kbps > obs.hk_req_kbps)
+                obs.hk_req_kbps = c->hk_req_kbps;
+            if (c->hk_mode > obs.hk_mode)
+                obs.hk_mode = c->hk_mode;
+        } else {
+            obs.ext_playing++;
+        }
+        if (!c->tracks[TRACK_VIDEO].use_tcp)
+            continue;
         int outq = 0;
         if (ioctl(c->fd, TIOCOUTQ, &outq) < 0 || outq < 0) outq = 0;
-        /* Use instantaneous kernel + userspace backlog to avoid double-counting IDR bursts. */
         size_t total_q = (size_t)outq + c->tx_len;
-        if (total_q > max_queued) max_queued = total_q;
-        if (c->had_skip || c->skipped_frames > 0) any_skipped = true;
+        bool skipped = (c->had_skip || c->skipped_frames > 0);
         c->peak_tx_len = c->tx_len;
         c->had_skip = false;
-    }
-
-    if (!any_tcp_playing) {
-        abr->high_ticks = 0;
-        abr->mild_ticks = 0;
-        abr->clean_ticks = 0;
-        return;
-    }
-
-    uint32_t next = abr->cur_bitrate;
-    const char *reason = NULL;
-
-    if (any_skipped || max_queued >= 128u * 1024u) {
-        abr->clean_ticks = 0;
-        abr->high_ticks = 0;
-        abr->mild_ticks = 0;
-        abr->hold_until_ms = now + 20000u;
-        if (!abr->last_drop_ms || (now - abr->last_drop_ms) >= 2000u) {
-            next = (abr->cur_bitrate * 7u) / 10u;
-            if (next < abr->min_bitrate) next = abr->min_bitrate;
-            abr->last_drop_ms = now;
-            reason = any_skipped ? "frame-skip" : "spike-queue";
-        }
-    } else if (max_queued >= 80u * 1024u) {
-        abr->clean_ticks = 0;
-        abr->mild_ticks = 0;
-        if (++abr->high_ticks >= 2) { /* 1.0s sustained heavy queue */
-            abr->high_ticks = 0;
-            abr->hold_until_ms = now + 20000u;
-            if (!abr->last_drop_ms || (now - abr->last_drop_ms) >= 2000u) {
-                next = (abr->cur_bitrate * 3u) / 4u;
-                if (next < abr->min_bitrate) next = abr->min_bitrate;
-                abr->last_drop_ms = now;
-                reason = "high-queue";
-            }
-        }
-    } else if (max_queued >= 40u * 1024u) {
-        abr->clean_ticks = 0;
-        abr->high_ticks = 0;
-        if (++abr->mild_ticks >= 4) { /* 2.0s sustained elevated TCP send queue */
-            abr->mild_ticks = 0;
-            abr->hold_until_ms = now + 20000u;
-            if (!abr->last_drop_ms || (now - abr->last_drop_ms) >= 2000u) {
-                next = (abr->cur_bitrate * 85u) / 100u;
-                if (next < abr->min_bitrate) next = abr->min_bitrate;
-                abr->last_drop_ms = now;
-                reason = "mild-queue";
-            }
-        }
-    } else {
-        abr->high_ticks = 0;
-        abr->mild_ticks = 0;
-        if (max_queued < 20u * 1024u && abr->cur_bitrate < abr->max_bitrate &&
-            (!abr->hold_until_ms || (int32_t)(now - abr->hold_until_ms) >= 0)) {
-            if (++abr->clean_ticks >= 30) { /* 15s clean delivery -> gentle +150 kbps step */
-                abr->clean_ticks = 0;
-                next = abr->cur_bitrate + 150000u;
-                if (next > abr->max_bitrate) next = abr->max_bitrate;
-                reason = "clean-ramp";
-            }
-        } else if (max_queued >= 20u * 1024u) {
-            abr->clean_ticks = 0;
-        }
-    }
-
-    /* Round to nearest 50 kbps for clean encoder steps */
-    next = ((next + 25000u) / 50000u) * 50000u;
-    if (next < abr->min_bitrate) next = abr->min_bitrate;
-    if (next > abr->max_bitrate) next = abr->max_bitrate;
-
-    if (reason && next != abr->cur_bitrate) {
-        if (set_encoder_bitrate(iav_fd, next)) {
-            rtsp_log("[abr] bitrate %u -> %u kbps (%s, max_q=%uB)",
-                     abr->cur_bitrate / 1000u, next / 1000u, reason, (unsigned)max_queued);
-            abr->cur_bitrate = next;
+        if (is_loop) {
+            obs.loop_tcp_playing = true;
+            if (total_q > obs.loop_max_queued) obs.loop_max_queued = total_q;
+            if (skipped) obs.loop_skipped = true;
         } else {
-            rtsp_log("[abr] SET_BITRATE_EX(%u) failed errno=%d", next, errno);
+            obs.ext_tcp_playing = true;
+            if (total_q > obs.ext_max_queued) obs.ext_max_queued = total_q;
+            if (skipped) obs.ext_skipped = true;
+        }
+    }
+
+    obs.talk_active = (g_talker != NULL &&
+                       g_talker->address.s_addr == htonl(INADDR_LOOPBACK) &&
+                       (uint32_t)(now - g_last_talk_ms) < TALK_IDLE_MS);
+
+    nest_abr_decision_t dec = nest_abr_step(abr, &obs, now);
+    if (dec.changed && dec.next_bitrate != abr->cur_bitrate) {
+        if (set_encoder_bitrate(iav_fd, dec.next_bitrate)) {
+            rtsp_log("[abr] bitrate %u -> %u kbps (%s, max_q=%uB, hk_vbr=%u, hk_mode=%s)",
+                     abr->cur_bitrate / 1000u, dec.next_bitrate / 1000u,
+                     dec.reason ? dec.reason : "step",
+                     (unsigned)dec.report_queued, obs.hk_req_kbps,
+                     nest_abr_hk_mode_name(obs.hk_mode));
+            abr->cur_bitrate = dec.next_bitrate;
+        } else {
+            rtsp_log("[abr] SET_BITRATE_EX(%u) failed errno=%d", dec.next_bitrate, errno);
         }
     }
 }
@@ -2376,6 +2345,10 @@ int main(int argc, char **argv) {
     uint32_t bitrate = 3000000;
     uint32_t min_bitrate = 0;
     bool abr_on = true;
+    bool hk_abr_on = false;
+    uint32_t hk_preview_kbps = 0;
+    uint32_t hk_live_kbps = 0;
+    uint32_t hk_talk_kbps = 0;
     int port = 554;
     uint32_t bayer = 2; /* GR - verified true daylight color on hwver=5 AR0330 */
     uint32_t mirror = 0;
@@ -2391,6 +2364,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) bitrate = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--min-bitrate") == 0 && i + 1 < argc) min_bitrate = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-abr") == 0) abr_on = false;
+        else if (strcmp(argv[i], "--homekit-abr") == 0) hk_abr_on = true;
+        else if (strcmp(argv[i], "--hk-preview-kbps") == 0 && i + 1 < argc) hk_preview_kbps = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--hk-live-kbps") == 0 && i + 1 < argc) hk_live_kbps = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--hk-talk-kbps") == 0 && i + 1 < argc) hk_talk_kbps = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "-y") == 0 && i + 1 < argc) bayer = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) mirror = (uint32_t)atoi(argv[++i]);
@@ -2535,12 +2512,9 @@ int main(int argc, char **argv) {
         start_bitrate = 1500000u;
         if (start_bitrate < min_bitrate) start_bitrate = min_bitrate;
     }
-    abr_state_t abr = {
-        .enabled = abr_on && (bitrate > min_bitrate),
-        .min_bitrate = min_bitrate,
-        .max_bitrate = bitrate,
-        .cur_bitrate = start_bitrate,
-    };
+    nest_abr_t abr;
+    nest_abr_init(&abr, abr_on, min_bitrate, bitrate, start_bitrate,
+                  hk_abr_on, hk_preview_kbps, hk_live_kbps, hk_talk_kbps);
     set_encoder_bitrate(fd, abr.cur_bitrate);
 
     /* ALSA changes the I²S clock. Update the DSP timebase before encoding. */
@@ -2575,9 +2549,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    rtsp_log("[nest_rtsp] streaming %dx%d H.264 (%u..%u kbps, start=%u kbps, abr=%d, bayer=%u, nv=%s)",
+    rtsp_log("[nest_rtsp] streaming %dx%d H.264 (%u..%u kbps, start=%u kbps, abr=%d, hk_abr=%d[%u/%u/%u], bayer=%u, nv=%s)",
              width, height, abr.min_bitrate / 1000u, abr.max_bitrate / 1000u,
-             abr.cur_bitrate / 1000u, abr.enabled ? 1 : 0, bayer,
+             abr.cur_bitrate / 1000u, abr.enabled ? 1 : 0, abr.hk_enabled ? 1 : 0,
+             abr.hk_preview_bps / 1000u, abr.hk_live_bps / 1000u, abr.hk_talk_bps / 1000u,
+             bayer,
              nv.mode == NV_MODE_ON ? "on" : nv.mode == NV_MODE_OFF ? "off" : "auto");
 
     fprintf(stderr, "[audio] microphone=%s speaker=%s\n",
