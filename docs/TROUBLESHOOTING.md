@@ -164,6 +164,8 @@ amixer sset 'PCM' 255                  # speaker digital level (stock boot is 21
 amixer sset 'Speaker' 57               # speaker analog level (stock boot is 37 / -20 dB)
 ```
 
+Check `/tmp/local_start.log` for mixer errors. The script retries each enabled control on every RTSP restart but logs only the first failure in a row for each control, up to 10 reports per `local_start.sh` run.
+
 Once you find a clean level, persist it in `/mnt/dropcam/camera.conf` so it survives reboots and firmware updates. If you want to disable periodic background JPEG snapshots (and take them only on demand via `SIGUSR1` / ONVIF `GetSnapshotUri`), add `EXTRA_RTSP_ARGS="--snapshot-interval 0"` to `camera.conf`.
 
 ### Audio Testing Before Enabling Speaker or Two-Way Mode

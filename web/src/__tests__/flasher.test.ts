@@ -191,19 +191,16 @@ describe('payload and UBIFS autoreflash script generation', () => {
     );
   });
 
-  it('keeps WM8974 simple mixer control names and nonfatal diagnostics aligned with local_start.sh', () => {
-    const sh = buildLocalStartSh(sampleCfg);
-    const repoLocalStart = readFileSync(resolve(process.cwd(), '../local_start.sh'), 'utf8');
-    for (const script of [sh, repoLocalStart]) {
-      expect(script).toContain("amixer -q sset 'ALC Enable' \"$MIC_ALC\" || true");
-      expect(script).toContain("amixer -q sset 'Capture Boost(+20dB)' \"$MIC_BOOST\" || true");
-      expect(script).toContain("amixer -q sset 'Capture PGA' \"$MIC_GAIN\" || true");
-      expect(script).toContain("amixer -q sset 'PCM' \"$SPEAKER_PCM\" || true");
-      expect(script).toContain("amixer -q sset 'Speaker' \"$SPEAKER_VOL\" || true");
-      expect(script).not.toContain('ALC Enable Switch');
-      expect(script).not.toContain('Capture PGA Volume');
-      expect(script).not.toMatch(/amixer[^\n]*2>\/dev\/null/);
-    }
+  it('keeps the WM8974 mixer and restart logic aligned with local_start.sh', () => {
+    const local = readFileSync(resolve(process.cwd(), '../local_start.sh'), 'utf8');
+    const generated = buildLocalStartSh();
+    const restartLoop = (script: string) => {
+      expect(script).toContain("set_mixer 'ALC Enable'");
+      expect(script).toContain("set_mixer 'Capture PGA'");
+      expect(script).toContain('mixer_reports_left=');
+      return script.slice(script.indexOf('mixer_reports_left=')).replace(/^ *#.*\n/gm, '');
+    };
+    expect(restartLoop(generated)).toBe(restartLoop(local));
   });
 
   it('builds a safe UBIFS autoreflash script with VID-offset-2048 attach, ubidetach -d 0, and a hardware identity check', () => {
