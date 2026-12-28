@@ -5,13 +5,17 @@
 #include "HAPPlatformFileHandle.h"
 #include "HAPPlatformRunLoop+Init.h"
 #include "cam_fixtures.h"
+#include "motion_filter.h"
 #include "native.h"
 #include "opus.h"
 #include "relay.h"
+#include "resource_guard.h"
 #include "rtsp_client.h"
 #include "session.h"
 #include "snapshot_client.h"
 #include "srtp.h"
+#include "talk_pacer.h"
+#include "talk_rx.h"
 #include "talkback.h"
 
 #include <arpa/inet.h>
@@ -53,6 +57,9 @@
 
 #define kIID_MotionSensor                   ((uint64_t)0x0070)
 #define kIID_MotionSensor_Detected          ((uint64_t)0x0071)
+#define kIID_MotionSensor_Name              ((uint64_t)0x0072)
+#define kIID_MotionSensor_StatusActive      ((uint64_t)0x0073)
+#define kIID_MotionSensor_StatusFault       ((uint64_t)0x0074)
 
 // Camera characteristic UUIDs defined in ADK HAPCharacteristicTypes.c (omitted from public header).
 extern const HAPUUID kHAPCharacteristicType_SupportedVideoStreamConfiguration;
@@ -79,7 +86,7 @@ extern const HAPUUID kHAPCharacteristicType_Active;
 #define kHAPCharacteristicDebugDescription_Active "active"
 #endif
 
-// Reused core services from ADK DB.c (17 attributes) + 2*8 camera + 3 mic + 3 speaker + 2 motion = 41.
+// Reused core services from ADK DB.c (17 attributes) + 2*8 camera + 3 mic + 3 speaker + 5 motion = 44.
 extern const HAPService accessoryInformationService;
 extern const HAPService hapProtocolInformationService;
 extern const HAPService pairingService;
@@ -98,6 +105,9 @@ static const HAPUInt8Characteristic microphoneVolumeChar;
 static const HAPBoolCharacteristic speakerMuteChar;
 static const HAPUInt8Characteristic speakerVolumeChar;
 static const HAPBoolCharacteristic motionDetectedChar;
+static const HAPStringCharacteristic motionNameChar;
+static const HAPBoolCharacteristic motionStatusActiveChar;
+static const HAPUInt8Characteristic motionStatusFaultChar;
 
 static HAPAccessory cameraAccessory;
 
@@ -187,6 +197,24 @@ typedef struct {
     uint32_t acc_audio_ssrc;
 } pending_setup_t;
 
+typedef enum {
+    HK_VMODE_NONE        = 0,
+    HK_VMODE_PREVIEW     = 1,
+    HK_VMODE_LOW_RES     = 2,
+    HK_VMODE_CONSTRAINED = 3,
+    HK_VMODE_LIVE        = 4
+} hk_video_mode_t;
+
+static const char *hk_vmode_name(hk_video_mode_t m) {
+    switch (m) {
+    case HK_VMODE_PREVIEW:     return "preview";
+    case HK_VMODE_LOW_RES:     return "lowres";
+    case HK_VMODE_CONSTRAINED: return "constrained";
+    case HK_VMODE_LIVE:        return "live";
+    default:                   return "none";
+    }
+}
+
 typedef struct {
     bool in_use;
     int svc_idx;
@@ -203,6 +231,13 @@ typedef struct {
     srtp_t audio_rx_ctx;
     uint32_t local_video_ssrc;
     uint32_t local_audio_ssrc;
+    uint16_t video_max_bitrate;
+    uint16_t req_width;
+    uint16_t req_height;
+    uint8_t req_fps;
+    uint16_t live_ref_vbr;
+    hk_video_mode_t video_mode;
+    bool sps_logged;
     uint8_t audio_pt;
     uint8_t audio_ptime; // 20 or 60 ms
     uint32_t audio_sample_rate; // 16000 or 24000 Hz
@@ -211,6 +246,8 @@ typedef struct {
     uint32_t pkt_count;
     uint32_t octet_count;
     uint32_t last_rtp_ts;
+    HAPTime window_start;
+    uint32_t window_octets, window_frames, window_send_fail, window_lost, window_wait_idr;
     uint32_t audio_pkt_count;
     uint32_t audio_octet_count;
     HAPTime next_rtcp_ms;
@@ -223,10 +260,18 @@ typedef struct {
     uint8_t audio_pack_buf[600];
     size_t audio_pack_len;
     talk_rtp talk;
+    talk_pacer_t talk_pacer;
+    talk_rx rx;
+    HAPPlatformTimerRef beat_timer;
+    HAPTime beat_due;
+    HAPPlatformTimerRef talk_pace_timer;
     HAPTime last_talk_ms;
     int16_t talk_pcm8[TALK_FRAME_SAMPLES];
     size_t talk_pcm8_len;
+    uint32_t talk_last_dec_samples;
     uint32_t talk_rx_pkts;
+    uint32_t talk_dec_ok;
+    uint32_t talk_plc_frames;
     uint32_t talk_auth_err;
     uint32_t talk_dec_err;
     uint32_t talk_tx_ok;
@@ -236,6 +281,45 @@ typedef struct {
     uint32_t talk_celt_pkts;
     uint32_t talk_bytes;
     uint8_t talk_last_toc;
+    uint32_t talk_non_apt;
+    uint32_t talk_seq_gap;
+    uint32_t talk_seq_ooo;
+    uint32_t talk_ts_jump;
+    uint32_t talk_ts_min;
+    uint32_t talk_ts_max;
+    uint32_t talk_ts_cnt;
+    uint16_t talk_prev_seq;
+    uint32_t talk_prev_ts;
+    bool talk_have_prev;
+    uint32_t talk_dt_min;
+    uint32_t talk_dt_max;
+    uint64_t talk_dt_sum;
+    uint32_t talk_dt_cnt;
+    uint32_t talk_jitter_fp;
+    uint32_t talk_g40;
+    uint32_t talk_g80;
+    uint32_t talk_g400;
+    uint32_t talk_rst_start;
+    uint32_t talk_rst_seq;
+    uint32_t talk_rst_ts;
+    uint32_t talk_dec_max_ms;
+    uint32_t talk_burst_max;
+    uint32_t talk_min_b;
+    uint32_t talk_max_b;
+    uint32_t talk_dtx_pkts;
+    uint32_t talk_toc_chg;
+    uint32_t talk_dec_min;
+    uint32_t talk_dec_max;
+    uint64_t talk_pcm_sum_sq;
+    uint32_t talk_pcm_n;
+    uint32_t talk_pcm_zero;
+    uint32_t talk_pcm_clip;
+    uint32_t talk_pcm_peak;
+    uint32_t talk_pcm_max_step;
+    uint32_t talk_pcm_big_step;
+    int16_t talk_pcm_prev;
+    bool talk_pcm_have_prev;
+    relay_emit_cursor video_cur;
     bool suspended;
 } cam_transport_t;
 
@@ -247,7 +331,10 @@ static struct {
     uint8_t mic_volume;
     bool speaker_mute;
     uint8_t speaker_volume;
-    bool motion_detected;
+    motion_filter_t motion_filter;
+    resource_guard_t rg;
+    bool rg_shed_secondary;
+    bool rg_shed_all;
     session_pool pool;
     pending_setup_t pending[2];
     cam_transport_t transports[2];
@@ -347,18 +434,110 @@ static bool init_srtp_ctx(srtp_t *ctx, srtp_ssrc_type_t dir, const srtp_params_t
     return st == srtp_err_status_ok;
 }
 
+static uint32_t isqrt64(uint64_t x) {
+    uint64_t r = 0, bit = (uint64_t)1 << 62;
+    while (bit > x)
+        bit >>= 2;
+    while (bit) {
+        if (x >= r + bit) {
+            x -= r + bit;
+            r = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)r;
+}
+
+static uint64_t cam_mono_us(void);
+
+// Independently measure run-loop stalls even after an underflow stops the pacer.
+static void talk_beat(HAPPlatformTimerRef timer, void *ctx) {
+    cam_transport_t *t = ctx;
+    HAPTime now = HAPPlatformClockGetCurrent();
+    t->beat_timer = 0;
+    if (timer && now > t->beat_due && now - t->beat_due > t->rx.beat_late_ms)
+        t->rx.beat_late_ms = (uint32_t)(now - t->beat_due);
+    if (!cam.stopping && t->in_use && now < t->last_talk_ms + 1000) {
+        t->beat_due = now + 100;
+        (void)HAPPlatformTimerRegister(&t->beat_timer, t->beat_due, talk_beat, t);
+    }
+}
+
+static void talk_pace_stop(cam_transport_t *t) {
+    if (t && t->beat_timer) {
+        HAPPlatformTimerDeregister(t->beat_timer);
+        t->beat_timer = 0;
+    }
+    if (t && t->talk_pace_timer) {
+        HAPPlatformTimerDeregister(t->talk_pace_timer);
+        t->talk_pace_timer = 0;
+    }
+}
+
 static void log_talkback_stats(cam_transport_t *t, const char *reason) {
     if (!t)
         return;
-    if (t->talk_rx_pkts || t->talk_auth_err || t->talk_dec_err || t->talk_tx_ok || t->talk_tx_drop) {
+    if (t->talk_rx_pkts || t->talk_auth_err || t->talk_dec_err || t->talk_tx_ok ||
+        t->talk_tx_drop || t->talk_non_apt || t->talk_seq_ooo) {
         uint32_t avg_b = t->talk_rx_pkts ? (t->talk_bytes / t->talk_rx_pkts) : 0;
+        uint32_t dt_avg = t->talk_dt_cnt ? (uint32_t)(t->talk_dt_sum / t->talk_dt_cnt) : 0;
+        uint32_t jitter_ms = (t->talk_jitter_fp + 8u) >> 4;
+        uint32_t rms = t->talk_pcm_n ? isqrt64(t->talk_pcm_sum_sq / t->talk_pcm_n) : 0;
+        uint32_t z_pct = t->talk_pcm_n ? (uint32_t)(((uint64_t)t->talk_pcm_zero * 100u) / t->talk_pcm_n) : 0;
+        uint32_t rst_tot = t->talk_rst_start + t->talk_rst_seq + t->talk_rst_ts;
+        rtsp_client_stats_t rs;
+        rtsp_client_take_stats(&rs);
+        talk_pacer_t *tp = &t->talk_pacer;
+        uint32_t lat_avg = tp->lat_cnt ? (uint32_t)(tp->lat_sum_ms / tp->lat_cnt) : 0;
         fprintf(stderr,
-                "[hap] talkback(%s): rx=%u ok=%u drop=%u auth_err=%u dec_err=%u "
+                "[hap] talkback(%s): rx=%u dec=%u plc=%u ok=%u(real=%u plc=%u) drop=%u auth_err=%u dec_err=%u "
                 "toc=0x%02x mode(silk=%u hyb=%u celt=%u) avgB=%u\n",
-                reason, t->talk_rx_pkts, t->talk_tx_ok, t->talk_tx_drop,
+                reason, t->talk_rx_pkts, t->talk_dec_ok, t->talk_plc_frames,
+                t->talk_tx_ok, tp->tx_real, tp->tx_plc, t->talk_tx_drop,
                 t->talk_auth_err, t->talk_dec_err, (unsigned)t->talk_last_toc,
                 t->talk_silk_pkts, t->talk_hybrid_pkts, t->talk_celt_pkts, avg_b);
+        fprintf(stderr,
+                "[hap] talkback-diag(%s): non_apt=%u toc_chg=%u B(%u/%u/%u dtx=%u) dec(%u..%u) "
+                "seq(gap=%u ooo=%u) ts(jump=%u %u..%u) rst(tot=%u start=%u seq=%u ts=%u) "
+                "dt(%u/%u/%u jit=%ums g40=%u g80=%u g400=%u) "
+                "pcm(rms=%u peak=%u z=%u%% clip=%u step=%u big=%u)\n",
+                reason, t->talk_non_apt, t->talk_toc_chg,
+                t->talk_rx_pkts ? t->talk_min_b : 0, avg_b, t->talk_max_b, t->talk_dtx_pkts,
+                t->talk_dec_min, t->talk_dec_max,
+                t->talk_seq_gap, t->talk_seq_ooo,
+                t->talk_ts_jump, t->talk_ts_min, t->talk_ts_max,
+                rst_tot, t->talk_rst_start, t->talk_rst_seq, t->talk_rst_ts,
+                t->talk_dt_cnt ? t->talk_dt_min : 0, dt_avg, t->talk_dt_max, jitter_ms,
+                t->talk_g40, t->talk_g80, t->talk_g400,
+                rms, t->talk_pcm_peak, z_pct, t->talk_pcm_clip,
+                t->talk_pcm_max_step, t->talk_pcm_big_step);
+        fprintf(stderr,
+                "[hap] talkback-ring(%s): occ(max=%u) lat(avg=%ums peak=%ums) "
+                "unf=%u ovf=%u(r=%u p=%u) stale=%u(r=%u p=%u) catchup=%u "
+                "sched(tlat=%ums/%u rtsp=%ums/o8=%u/g15=%u/g40=%u/y%u rxmax=%uB dec=%ums burst=%u)\n",
+                reason, tp->occ_max, lat_avg, tp->lat_max_ms,
+                tp->unf_count, tp->ovf_drops, tp->ovf_real, tp->ovf_plc,
+                tp->stale_drops, tp->stale_real, tp->stale_plc, tp->catchup_ticks,
+                tp->tlat_max_ms, tp->tlat_gt40, rs.cb_max_ms, rs.cb_over8, rs.cb_gt15,
+                rs.cb_gt40, rs.cb_yields, rs.rx_buf_max,
+                t->talk_dec_max_ms, t->talk_burst_max);
+        if (tp->burst_recovery) {
+            talk_rx *r = &t->rx;
+            fprintf(stderr, "[hap] talk-rx(%s): stamp=%d samples=%u missing=%u jumps=%u "
+                    "kernel_gap=%ums queue=%ums overflow=%d/%u gaps=%u(pre=%u queued=%u mixed=%u unknown=%u) "
+                    "cb=%uus yields=%u beat_late=%ums train=%u joins=%u thin_plc=%u\n",
+                    reason, r->enabled, r->samples, r->missing, r->jumps,
+                    r->max_kernel_gap_ms, r->max_age_ms, r->overflow_enabled, r->drops,
+                    r->long_gaps, r->pre_socket, r->queued, r->mixed, r->unknown,
+                    r->cb_max_us, r->yields, r->beat_late_ms, r->burst_max, tp->joins, tp->thinned_plc);
+            *r = (talk_rx){.enabled=r->enabled, .overflow_enabled=r->overflow_enabled,
+                           .last_overflow=r->last_overflow};
+        }
         t->talk_rx_pkts = 0;
+        t->talk_dec_ok = 0;
+        t->talk_plc_frames = 0;
         t->talk_auth_err = 0;
         t->talk_dec_err = 0;
         t->talk_tx_ok = 0;
@@ -368,6 +547,42 @@ static void log_talkback_stats(cam_transport_t *t, const char *reason) {
         t->talk_celt_pkts = 0;
         t->talk_bytes = 0;
         t->talk_last_toc = 0;
+        t->talk_non_apt = 0;
+        t->talk_seq_gap = 0;
+        t->talk_seq_ooo = 0;
+        t->talk_ts_jump = 0;
+        t->talk_ts_min = 0;
+        t->talk_ts_max = 0;
+        t->talk_ts_cnt = 0;
+        t->talk_have_prev = false;
+        t->talk_dt_min = 0;
+        t->talk_dt_max = 0;
+        t->talk_dt_sum = 0;
+        t->talk_dt_cnt = 0;
+        t->talk_jitter_fp = 0;
+        t->talk_g40 = 0;
+        t->talk_g80 = 0;
+        t->talk_g400 = 0;
+        t->talk_rst_start = 0;
+        t->talk_rst_seq = 0;
+        t->talk_rst_ts = 0;
+        t->talk_dec_max_ms = 0;
+        t->talk_burst_max = 0;
+        t->talk_min_b = 0;
+        t->talk_max_b = 0;
+        t->talk_dtx_pkts = 0;
+        t->talk_toc_chg = 0;
+        t->talk_dec_min = 0;
+        t->talk_dec_max = 0;
+        t->talk_pcm_sum_sq = 0;
+        t->talk_pcm_n = 0;
+        t->talk_pcm_zero = 0;
+        t->talk_pcm_clip = 0;
+        t->talk_pcm_peak = 0;
+        t->talk_pcm_max_step = 0;
+        t->talk_pcm_big_step = 0;
+        t->talk_pcm_have_prev = false;
+        talk_pacer_reset_stats(tp);
     }
 }
 
@@ -396,16 +611,38 @@ static bool any_active_talkback(HAPTime now) {
         if (!s->playing || !s->speaker || !s->transport)
             continue;
         cam_transport_t *t = (cam_transport_t *)s->transport;
-        if (t->last_talk_ms && now < t->last_talk_ms + 400)
+        if (t->last_talk_ms && (now < t->last_talk_ms + (native_burst_talk ? 900 : 400) ||
+                                (native_burst_talk && t->talk_pacer.count)))
             return true;
     }
     return false;
+}
+
+// Successful UDP handoff only. Remote reception and rendering require a receiver.
+static void video_window(cam_transport_t *t, HAPTime now, bool final) {
+    if (!native_burst_talk || !rtsp_client_enabled() || !t->window_start || now <= t->window_start)
+        return;
+    uint32_t elapsed = (uint32_t)(now - t->window_start);
+    if (!final && elapsed < 5000) return;
+    fprintf(stderr, "[hap] video-window svc=%d hint=%u ms=%u bytes=%u marker=%u "
+            "kbps=%u fps_x10=%u send_fail=%u relay_loss=%u wait_idr=%u\n",
+            t->svc_idx, (unsigned)t->video_max_bitrate, elapsed,
+            t->window_octets, t->window_frames,
+            (unsigned)((uint64_t)t->window_octets * 8 / elapsed),
+            (unsigned)((uint64_t)t->window_frames * 10000 / elapsed),
+            t->window_send_fail, t->window_lost, t->window_wait_idr);
+    t->window_start = now;
+    t->window_octets = t->window_frames = t->window_send_fail = 0;
+    t->window_lost = t->window_wait_idr = 0;
 }
 
 static void release_transport(void *arg) {
     cam_transport_t *t = (cam_transport_t *)arg;
     if (!t || !t->in_use)
         return;
+    talk_pace_stop(t);
+    video_window(t, HAPPlatformClockGetCurrent(), true);
+    talk_pacer_clear(&t->talk_pacer);
     log_talkback_stats(t, "release");
     int svc_idx = t->svc_idx;
     if (t->video_handle) {
@@ -571,6 +808,92 @@ static bool rtsp_talk_sink(void *context, const uint8_t *packet, size_t len) {
     return rtsp_client_send_speaker(packet, len);
 }
 
+static bool talk_pace_emit(void *ctx, const uint8_t pcmu[TALK_PACER_FRAME_BYTES],
+                           uint64_t now_ms, bool is_plc) {
+    (void)is_plc;
+    cam_transport_t *t = (cam_transport_t *)ctx;
+    if (!t || !t->in_use || !t->slot || !t->slot->playing || !t->slot->speaker ||
+        t->suspended || cam.speaker_mute || !rtsp_client_speaker_ready()) {
+        return false;
+    }
+    uint8_t ch = rtsp_client_speaker_channel();
+    if (talk_rtp_send(&t->talk, t->slot, t->slot->owner, now_ms, ch,
+                      pcmu, TALK_PACER_FRAME_BYTES, rtsp_talk_sink, NULL)) {
+        t->talk_tx_ok++;
+        return true;
+    }
+    t->talk_tx_drop++;
+    return false;
+}
+
+static void talk_pace_tick(HAPPlatformTimerRef timer, void *ctx);
+
+static void talk_pace_arm(cam_transport_t *t, HAPTime deadline) {
+    if (!t || !t->in_use || cam.stopping || t->talk_pace_timer)
+        return;
+    (void)HAPPlatformTimerRegister(&t->talk_pace_timer, deadline, talk_pace_tick, t);
+}
+
+static void talk_pace_tick(HAPPlatformTimerRef timer, void *ctx) {
+    (void)timer;
+    cam_transport_t *t = (cam_transport_t *)ctx;
+    if (!t)
+        return;
+    t->talk_pace_timer = 0;
+    if (cam.stopping || !t->in_use || !t->slot || !t->slot->playing || !t->slot->speaker ||
+        t->suspended || cam.speaker_mute) {
+        return;
+    }
+    HAPTime now = HAPPlatformClockGetCurrent();
+    (void)talk_pacer_tick(&t->talk_pacer, now, talk_pace_emit, t);
+    if (t->talk_pacer.next_pace_ms)
+        talk_pace_arm(t, t->talk_pacer.next_pace_ms);
+}
+
+static void push_pcm8_to_pacer(cam_transport_t *t, const int16_t *pcm8, opus_int32 decoded,
+                               HAPTime now, bool record_pcm_stats, bool is_plc) {
+    for (opus_int32 k = 0; k < decoded; ++k) {
+        int16_t s = pcm8[k];
+        if (record_pcm_stats) {
+            int32_t abs_s = (s < 0) ? -(int32_t)s : (int32_t)s;
+            t->talk_pcm_sum_sq += (uint64_t)((int64_t)s * (int64_t)s);
+            t->talk_pcm_n++;
+            if (abs_s <= 16)
+                t->talk_pcm_zero++;
+            if (abs_s >= 32000)
+                t->talk_pcm_clip++;
+            if ((uint32_t)abs_s > t->talk_pcm_peak)
+                t->talk_pcm_peak = (uint32_t)abs_s;
+            if (t->talk_pcm_have_prev) {
+                int32_t d = (int32_t)s - (int32_t)t->talk_pcm_prev;
+                if (d < 0)
+                    d = -d;
+                if ((uint32_t)d > t->talk_pcm_max_step)
+                    t->talk_pcm_max_step = (uint32_t)d;
+                if (d >= 8000)
+                    t->talk_pcm_big_step++;
+            }
+            t->talk_pcm_prev = s;
+            t->talk_pcm_have_prev = true;
+        }
+        if (cam.speaker_volume == 0) {
+            s = 0;
+        } else if (cam.speaker_volume < 100) {
+            s = (int16_t)(((int32_t)s * (int32_t)cam.speaker_volume) / 100);
+        }
+        t->talk_pcm8[t->talk_pcm8_len++] = s;
+        if (t->talk_pcm8_len == TALK_FRAME_SAMPLES) {
+            uint8_t pcmu[TALK_FRAME_SAMPLES];
+            for (size_t j = 0; j < TALK_FRAME_SAMPLES; ++j)
+                pcmu[j] = pcm16_to_ulaw(t->talk_pcm8[j]);
+            t->talk_pcm8_len = 0;
+            (void)talk_pacer_push(&t->talk_pacer, pcmu, now, is_plc, talk_pace_emit, t);
+            HAPTime next_dl = t->talk_pacer.next_pace_ms ? t->talk_pacer.next_pace_ms : (now + 20u);
+            talk_pace_arm(t, next_dl);
+        }
+    }
+}
+
 static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEvent ev, void *ctx) {
     (void)h;
     if (!ev.isReadyForReading)
@@ -579,10 +902,22 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
     if (!t || !t->in_use || t->audio_fd < 0 || !t->audio_rx_ctx || !t->slot)
         return;
     uint8_t buf[1500];
-    for (;;) {
-        ssize_t n = recvfrom(t->audio_fd, buf, sizeof buf, MSG_DONTWAIT, NULL, NULL);
+    uint32_t burst_pkts = 0;
+    uint64_t start = native_burst_talk ? cam_mono_us() : 0;
+    for (unsigned read_count = 0;; ++read_count) {
+        // ADK select is level-triggered. Count even rejected datagrams and
+        // return between decode groups so other sockets and timers can run.
+        if (native_burst_talk && read_count &&
+            (read_count >= TALK_RX_LIMIT || cam_mono_us() - start >= TALK_RX_BUDGET_US)) {
+            t->rx.yields++;
+            break;
+        }
+        talk_stamp stamp = {0};
+        ssize_t n = native_burst_talk ? talk_recv(t->audio_fd, buf, sizeof buf, &stamp)
+                                     : recvfrom(t->audio_fd, buf, sizeof buf, MSG_DONTWAIT, NULL, NULL);
         if (n <= 0)
             break;
+        uint64_t dequeued = native_burst_talk ? cam_mono_us() : 0;
         if (n < 12 || (buf[0] & 0xc0) != 0x80)
             continue;
         // RFC 5761 RTCP demux: PT 192..223 (SR=200, RR=201, SDES=202, BYE=203, APP=204)
@@ -603,8 +938,13 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
             t->talk_auth_err++;
             continue;
         }
-        if ((buf[1] & 0x7f) != t->audio_pt)
+        if ((buf[1] & 0x7f) != t->audio_pt) {
+            t->talk_non_apt++;
             continue;
+        }
+        uint16_t rtp_seq = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+        uint32_t rtp_ts = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
+                          ((uint32_t)buf[6] << 8) | buf[7];
         size_t off = 12 + (size_t)(buf[0] & 0x0f) * 4;
         if (off > (size_t)len)
             continue;
@@ -639,26 +979,105 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
                 if (other != t->slot && other->playing && other->speaker && other->transport) {
                     cam_transport_t *ot = (cam_transport_t *)other->transport;
                     if (now >= ot->last_talk_ms + 1000) {
+                        talk_pace_stop(ot);
+                        talk_pacer_clear(&ot->talk_pacer);
                         log_talkback_stats(ot, "idle");
                         (void)talk(&cam.pool, other->owner, other->id, false);
                         ot->talk.start = true;
                         ot->talk_pcm8_len = 0;
+                        ot->talk_have_prev = false;
                     }
                 }
             }
             if (!talk(&cam.pool, t->slot->owner, t->slot->id, true))
                 continue;
         }
-        if (t->last_talk_ms == 0 || now >= t->last_talk_ms + 400) {
+
+        // Classify RTP continuity strictly by RTP seq/ts (NEVER reset Opus on wall-clock jitter alone).
+        talk_rtp_decision_t rd = talk_rtp_classify(t->talk_have_prev, t->talk_prev_seq, t->talk_prev_ts,
+                                                   rtp_seq, rtp_ts, t->audio_sample_rate, t->audio_ptime);
+        if (rd.action == TALK_RTP_LATE_OOO) {
+            t->talk_seq_ooo++;
+            continue;
+        }
+
+        burst_pkts++;
+        if (t->talk_rx_pkts > 0) {
+            uint32_t dt = (now >= t->last_talk_ms) ? (uint32_t)(now - t->last_talk_ms) : 0;
+            if (t->talk_dt_cnt == 0 || dt < t->talk_dt_min)
+                t->talk_dt_min = dt;
+            if (dt > t->talk_dt_max)
+                t->talk_dt_max = dt;
+            t->talk_dt_sum += dt;
+            t->talk_dt_cnt++;
+            int32_t d_ms = (int32_t)dt - (int32_t)t->audio_ptime;
+            if (d_ms < 0)
+                d_ms = -d_ms;
+            t->talk_jitter_fp += (uint32_t)d_ms - ((t->talk_jitter_fp + 8u) >> 4);
+            if (dt > 40)
+                t->talk_g40++;
+            if (dt > 80)
+                t->talk_g80++;
+            if (dt >= 400)
+                t->talk_g400++;
+        }
+        t->last_talk_ms = now;
+        if (native_burst_talk) {
+            talk_observe(&t->rx, stamp, dequeued);
+            if (!t->beat_timer) talk_beat(0, t);
+        }
+
+        if (t->talk_have_prev) {
+            if (t->talk_ts_cnt == 0 || rd.tdiff < t->talk_ts_min)
+                t->talk_ts_min = rd.tdiff;
+            if (rd.tdiff > t->talk_ts_max)
+                t->talk_ts_max = rd.tdiff;
+            t->talk_ts_cnt++;
+            if (rd.ts_unexpected)
+                t->talk_ts_jump++;
+            t->talk_seq_gap += rd.lost_pkts;
+        }
+        t->talk_prev_seq = rtp_seq;
+        t->talk_prev_ts = rtp_ts;
+        t->talk_have_prev = true;
+
+        if (rd.action == TALK_RTP_START || rd.action == TALK_RTP_RESET_SEQ || rd.action == TALK_RTP_RESET_TS) {
+            if (rd.action == TALK_RTP_START)
+                t->talk_rst_start++;
+            else if (rd.action == TALK_RTP_RESET_SEQ)
+                t->talk_rst_seq++;
+            else
+                t->talk_rst_ts++;
             t->talk.start = true;
             t->talk_pcm8_len = 0;
             opus_decoder_ctl(cam.opus_dec, OPUS_RESET_STATE);
+        } else if (rd.action == TALK_RTP_LOSS && rd.plc_frames > 0) {
+            // Small packet loss: run stock libopus PLC to preserve continuous decoder state.
+            opus_int32 plc_len = (opus_int32)(t->talk_last_dec_samples ? t->talk_last_dec_samples : TALK_FRAME_SAMPLES);
+            if (plc_len > 960)
+                plc_len = 960;
+            for (uint32_t p = 0; p < rd.plc_frames; ++p) {
+                int16_t plc_pcm[960];
+                opus_int32 pd = opus_decode(cam.opus_dec, NULL, 0, plc_pcm, plc_len, 0);
+                if (pd > 0) {
+                    t->talk_plc_frames++;
+                    push_pcm8_to_pacer(t, plc_pcm, pd, now, false, true);
+                }
+            }
         }
-        t->last_talk_ms = now;
-        t->talk_rx_pkts++;
+
         size_t pay_len = rtp_end - off;
         uint8_t toc = buf[off];
         uint8_t cfg = toc >> 3;
+        if (t->talk_rx_pkts > 0 && toc != t->talk_last_toc)
+            t->talk_toc_chg++;
+        if (t->talk_rx_pkts == 0 || (uint32_t)pay_len < t->talk_min_b)
+            t->talk_min_b = (uint32_t)pay_len;
+        if ((uint32_t)pay_len > t->talk_max_b)
+            t->talk_max_b = (uint32_t)pay_len;
+        if (pay_len <= 3)
+            t->talk_dtx_pkts++;
+        t->talk_rx_pkts++;
         t->talk_last_toc = toc;
         t->talk_bytes += (uint32_t)pay_len;
         if (cfg < 12)
@@ -669,34 +1088,32 @@ static void on_audio_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHan
             t->talk_celt_pkts++;
 
         int16_t pcm8[960];
+        HAPTime dec_t0 = HAPPlatformClockGetCurrent();
         opus_int32 decoded = opus_decode(cam.opus_dec, buf + off, (opus_int32)pay_len,
                                          pcm8, 960, 0);
+        HAPTime dec_t1 = HAPPlatformClockGetCurrent();
+        uint32_t dec_ms = (dec_t1 >= dec_t0) ? (uint32_t)(dec_t1 - dec_t0) : 0u;
+        if (dec_ms > t->talk_dec_max_ms)
+            t->talk_dec_max_ms = dec_ms;
         if (decoded <= 0) {
             t->talk_dec_err++;
             continue;
         }
-        uint8_t ch = rtsp_client_speaker_channel();
-        for (opus_int32 k = 0; k < decoded; ++k) {
-            int16_t s = pcm8[k];
-            if (cam.speaker_volume == 0) {
-                s = 0;
-            } else if (cam.speaker_volume < 100) {
-                s = (int16_t)(((int32_t)s * (int32_t)cam.speaker_volume) / 100);
-            }
-            t->talk_pcm8[t->talk_pcm8_len++] = s;
-            if (t->talk_pcm8_len == TALK_FRAME_SAMPLES) {
-                uint8_t pcmu[TALK_FRAME_SAMPLES];
-                for (size_t j = 0; j < TALK_FRAME_SAMPLES; ++j)
-                    pcmu[j] = pcm16_to_ulaw(t->talk_pcm8[j]);
-                t->talk_pcm8_len = 0;
-                if (talk_rtp_send(&t->talk, t->slot, t->slot->owner, now, ch,
-                                  pcmu, sizeof pcmu, rtsp_talk_sink, NULL)) {
-                    t->talk_tx_ok++;
-                } else {
-                    t->talk_tx_drop++;
-                }
-            }
-        }
+        t->talk_dec_ok++;
+        t->talk_last_dec_samples = (uint32_t)decoded;
+        if (t->talk_dec_min == 0 || (uint32_t)decoded < t->talk_dec_min)
+            t->talk_dec_min = (uint32_t)decoded;
+        if ((uint32_t)decoded > t->talk_dec_max)
+            t->talk_dec_max = (uint32_t)decoded;
+        push_pcm8_to_pacer(t, pcm8, decoded, now, true, false);
+    }
+    if (burst_pkts > t->talk_burst_max)
+        t->talk_burst_max = burst_pkts;
+    if (burst_pkts > 0)
+        talk_pacer_clamp_stale(&t->talk_pacer);
+    if (native_burst_talk) {
+        uint32_t elapsed = (uint32_t)(cam_mono_us() - start);
+        if (elapsed > t->rx.cb_max_us) t->rx.cb_max_us = elapsed;
     }
 }
 
@@ -704,16 +1121,26 @@ static bool srtp_video_out(void *arg, uint8_t *buf, size_t len) {
     cam_transport_t *t = (cam_transport_t *)arg;
     if (!t || !t->in_use || !t->tx_ctx || t->video_fd < 0 || len < 12)
         return false;
-    t->pkt_count++;
-    t->octet_count += (uint32_t)(len - 12);
-    t->last_rtp_ts = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
+    bool marker = (buf[1] & 128) != 0;
+    uint32_t ts = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
                      ((uint32_t)buf[6] << 8) | buf[7];
     int srtp_len = (int)len;
-    if (srtp_protect(t->tx_ctx, buf, &srtp_len) != srtp_err_status_ok)
+    if (srtp_protect(t->tx_ctx, buf, &srtp_len) != srtp_err_status_ok) {
+        t->window_send_fail++;
         return false;
+    }
     ssize_t sent = sendto(t->video_fd, buf, (size_t)srtp_len, MSG_DONTWAIT,
                           (const struct sockaddr *)&t->remote_video, sizeof t->remote_video);
-    return sent == srtp_len || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    if (sent != srtp_len) {
+        t->window_send_fail++;
+        return false; // an unsent fragment invalidates this AU, resync at IDR
+    }
+    t->pkt_count++;
+    t->octet_count += (uint32_t)(len - 12);
+    t->last_rtp_ts = ts;
+    t->window_octets += (uint32_t)(len - 12);
+    t->window_frames += marker;
+    return true;
 }
 
 static void on_video_udp_readable(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEvent ev, void *ctx) {
@@ -869,11 +1296,184 @@ static int16_t ulaw_to_pcm16_init(uint8_t u) {
     return (int16_t)((u & 0x80) ? (0x84 - t) : (t - 0x84));
 }
 
+static uint64_t cam_mono_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+    return (uint64_t)HAPPlatformClockGetCurrent() * 1000ull;
+}
+
+static bool cam_video_has_pending(void *ctx) {
+    (void)ctx;
+    for (int i = 0; i < 2; ++i) {
+        stream_slot *s = &cam.pool.slots[i];
+        if (!s->playing || !s->transport)
+            continue;
+        cam_transport_t *t = (cam_transport_t *)s->transport;
+        if (!t->suspended && t->video_cur.active)
+            return true;
+    }
+    return false;
+}
+
+static unsigned cam_video_drain_step(unsigned max_pkts, uint64_t deadline_us, void *ctx) {
+    (void)ctx;
+    if (max_pkts == 0) {
+        // Explicit abort/reset on RTSP disconnect or stop: clear half-emitted AU cursors.
+        for (int i = 0; i < 2; ++i) {
+            stream_slot *s = &cam.pool.slots[i];
+            if (s->transport) {
+                cam_transport_t *t = (cam_transport_t *)s->transport;
+                if (t->video_cur.active) {
+                    t->video_cur.active = false;
+                    s->video.synced = false;
+                }
+            }
+        }
+        return 0;
+    }
+    if (cam.stopping)
+        return 0;
+    unsigned total = 0;
+    for (int i = 0; i < 2 && total < max_pkts; ++i) {
+        stream_slot *s = &cam.pool.slots[i];
+        if (!s->playing || !s->transport)
+            continue;
+        cam_transport_t *t = (cam_transport_t *)s->transport;
+        if (t->suspended || !t->video_cur.active)
+            continue;
+        while (t->video_cur.active && total < max_pkts) {
+            if (total > 0 && deadline_us > 0 && cam_mono_us() >= deadline_us)
+                return total;
+            unsigned emitted = 0;
+            int r = relay_emit_step(&cam.video_src, &s->video, &t->video_cur,
+                                    srtp_video_out, t, 1u, &emitted);
+            total += emitted;
+            if (r != 0)
+                break;
+        }
+    }
+    return total;
+}
+
+typedef struct {
+    const uint8_t *buf;
+    size_t bits, pos;
+} sps_bits_t;
+
+static bool sps_read_u(sps_bits_t *b, unsigned n, uint32_t *out) {
+    if (n > 32 || b->pos + n > b->bits) return false;
+    uint32_t v = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        size_t p = b->pos++;
+        v = (v << 1) | ((b->buf[p >> 3] >> (7u - (p & 7u))) & 1u);
+    }
+    *out = v;
+    return true;
+}
+
+static bool sps_read_ue(sps_bits_t *b, uint32_t *out) {
+    unsigned zeros = 0;
+    uint32_t bit = 0;
+    while (zeros < 31) {
+        if (!sps_read_u(b, 1, &bit)) return false;
+        if (bit) break;
+        zeros++;
+    }
+    if (zeros >= 31) return false;
+    uint32_t suffix = 0;
+    if (zeros && !sps_read_u(b, zeros, &suffix)) return false;
+    *out = ((1u << zeros) - 1u) + suffix;
+    return true;
+}
+
+static bool sps_skip_scaling_list(sps_bits_t *b, unsigned size) {
+    int last = 8, next = 8;
+    for (unsigned j = 0; j < size; ++j) {
+        if (next != 0) {
+            uint32_t code = 0;
+            if (!sps_read_ue(b, &code)) return false;
+            int32_t delta = (code & 1u) ? (int32_t)((code + 1u) >> 1) : -(int32_t)(code >> 1);
+            next = (last + delta + 256) & 255;
+        }
+        last = (next == 0) ? last : next;
+    }
+    return true;
+}
+
+// Parse H.264 SPS RBSP (ISO/IEC 14496-10 7.3.2.1.1) to log actual encoded dimensions.
+static bool parse_h264_sps_dims(const uint8_t *nal, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    if (!nal || len < 5 || (nal[0] & 31u) != 7u) return false;
+    uint8_t rbsp[256];
+    size_t rlen = 0;
+    for (size_t i = 1; i < len && rlen < sizeof rbsp; ++i) {
+        if (i >= 3 && nal[i - 2] == 0 && nal[i - 1] == 0 && nal[i] == 3)
+            continue;
+        rbsp[rlen++] = nal[i];
+    }
+    sps_bits_t b = { .buf = rbsp, .bits = rlen * 8u, .pos = 0 };
+    uint32_t profile = 0, dummy = 0, chroma = 1, poc = 0, sep = 0;
+    if (!sps_read_u(&b, 8, &profile) || !sps_read_u(&b, 16, &dummy) || !sps_read_ue(&b, &dummy))
+        return false;
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 ||
+        profile == 44 || profile == 83 || profile == 86 || profile == 118 ||
+        profile == 128 || profile == 138 || profile == 139 || profile == 134) {
+        if (!sps_read_ue(&b, &chroma)) return false;
+        if (chroma == 3 && !sps_read_u(&b, 1, &sep)) return false;
+        if (!sps_read_ue(&b, &dummy) || !sps_read_ue(&b, &dummy) || !sps_read_u(&b, 1, &dummy))
+            return false;
+        uint32_t has_sm = 0;
+        if (!sps_read_u(&b, 1, &has_sm)) return false;
+        if (has_sm) {
+            unsigned nlists = (chroma != 3) ? 8u : 12u;
+            for (unsigned i = 0; i < nlists; ++i) {
+                uint32_t pres = 0;
+                if (!sps_read_u(&b, 1, &pres)) return false;
+                if (pres && !sps_skip_scaling_list(&b, i < 6u ? 16u : 64u)) return false;
+            }
+        }
+    }
+    if (!sps_read_ue(&b, &dummy) || !sps_read_ue(&b, &poc)) return false;
+    if (poc == 0) {
+        if (!sps_read_ue(&b, &dummy)) return false;
+    } else if (poc == 1) {
+        uint32_t nref = 0;
+        if (!sps_read_u(&b, 1, &dummy) || !sps_read_ue(&b, &dummy) ||
+            !sps_read_ue(&b, &dummy) || !sps_read_ue(&b, &nref) || nref > 255u)
+            return false;
+        for (uint32_t i = 0; i < nref; ++i)
+            if (!sps_read_ue(&b, &dummy)) return false;
+    }
+    uint32_t mbs_w = 0, mbs_h = 0, frame_mbs = 0, crop = 0;
+    if (!sps_read_ue(&b, &dummy) || !sps_read_u(&b, 1, &dummy) ||
+        !sps_read_ue(&b, &mbs_w) || !sps_read_ue(&b, &mbs_h) ||
+        !sps_read_u(&b, 1, &frame_mbs))
+        return false;
+    if (!frame_mbs && !sps_read_u(&b, 1, &dummy)) return false;
+    if (!sps_read_u(&b, 1, &dummy) || !sps_read_u(&b, 1, &crop)) return false;
+    uint32_t cl = 0, cr = 0, ct = 0, cb = 0;
+    if (crop) {
+        if (!sps_read_ue(&b, &cl) || !sps_read_ue(&b, &cr) ||
+            !sps_read_ue(&b, &ct) || !sps_read_ue(&b, &cb))
+            return false;
+    }
+    uint32_t unit_x = (chroma == 1 || chroma == 2) ? 2u : 1u;
+    uint32_t unit_y = ((chroma == 1) ? 2u : 1u) * (2u - frame_mbs);
+    if (sep) { unit_x = 1u; unit_y = 2u - frame_mbs; }
+    uint32_t w = (mbs_w + 1u) * 16u;
+    uint32_t h = (2u - frame_mbs) * (mbs_h + 1u) * 16u;
+    if (unit_x * (cl + cr) >= w || unit_y * (ct + cb) >= h) return false;
+    *out_w = w - unit_x * (cl + cr);
+    *out_h = h - unit_y * (ct + cb);
+    return true;
+}
+
 static void on_rtsp_video_rtp(const uint8_t *rtp, size_t len, void *ctx) {
     (void)ctx;
     if (cam.stopping || !any_active_stream())
         return;
-    if (relay_feed(&cam.video_src, rtp, len) != READY)
+    relay_result result = relay_feed(&cam.video_src, rtp, len);
+    if (result == MORE)
         return;
     HAPTime now = HAPPlatformClockGetCurrent();
     for (int i = 0; i < 2; ++i) {
@@ -883,9 +1483,23 @@ static void on_rtsp_video_rtp(const uint8_t *rtp, size_t len, void *ctx) {
         cam_transport_t *t = (cam_transport_t *)s->transport;
         if (t->suspended)
             continue;
+        if (result == LOST) {
+            t->window_lost++;
+            continue;
+        }
+        if (!t->sps_logged && cam.video_src.nsps > 0) {
+            uint32_t sw = 0, sh = 0;
+            if (parse_h264_sps_dims(cam.video_src.sps, cam.video_src.nsps, &sw, &sh)) {
+                t->sps_logged = true;
+                fprintf(stderr, "[hap] video-sps svc=%d sps=%ux%u requested=%ux%u mode=%s\n",
+                        t->svc_idx, sw, sh, (unsigned)t->req_width, (unsigned)t->req_height,
+                        hk_vmode_name(t->video_mode));
+            }
+        }
         if (now >= t->next_rtcp_ms)
             send_rtcp_sr(t, now);
-        (void)relay_emit(&cam.video_src, &s->video, srtp_video_out, t);
+        if (!relay_emit_begin(&cam.video_src, &s->video, &t->video_cur))
+            t->window_wait_idr++;
     }
 }
 
@@ -901,6 +1515,11 @@ static void on_rtsp_audio_rtp(const uint8_t *rtp, size_t len, void *ctx) {
     HAPTime now = HAPPlatformClockGetCurrent();
     if (cam.mic_mute || (native_half_duplex_talk && any_active_talkback(now))) {
         cam.pcm8_len = 0;
+        // A partial 60 ms packet must never carry pre-mute speech after resume.
+        for (int i = 0; i < 2; ++i) {
+            cam.transports[i].audio_pack_cnt = 0;
+            cam.transports[i].audio_pack_len = 0;
+        }
         return;
     }
     const uint8_t *src = rtp + 12 + csrc_bytes;
@@ -935,11 +1554,30 @@ static void on_rtsp_audio_rtp(const uint8_t *rtp, size_t len, void *ctx) {
 static void update_frame_timer(void) {
     if (rtsp_client_enabled()) {
         if (any_active_stream()) {
+            uint32_t max_vbr = 0;
+            hk_video_mode_t best_mode = HK_VMODE_NONE;
+            for (int i = 0; i < 2; ++i) {
+                stream_slot *s = &cam.pool.slots[i];
+                if (s->playing && s->transport) {
+                    cam_transport_t *t = (cam_transport_t *)s->transport;
+                    if (!t->suspended) {
+                        if (t->video_max_bitrate > max_vbr)
+                            max_vbr = t->video_max_bitrate;
+                        if (t->video_mode > best_mode)
+                            best_mode = t->video_mode;
+                    }
+                }
+            }
+            rtsp_client_set_video_hint(max_vbr,
+                                       best_mode != HK_VMODE_NONE ? hk_vmode_name(best_mode) : NULL);
             if (!cam.video_src.initialized)
                 memset(&cam.video_src, 0, sizeof cam.video_src);
             rtsp_client_start();
         } else {
+            rtsp_client_set_video_hint(0, NULL);
             rtsp_client_stop();
+            for (int i = 0; i < 2; ++i)
+                cam.transports[i].video_cur.active = false;
             memset(&cam.video_src, 0, sizeof cam.video_src);
             cam.pcm8_len = 0;
         }
@@ -976,21 +1614,112 @@ static void motion_tick(HAPPlatformTimerRef timer, void *ctx) {
     cam.motion_timer = 0;
     if (cam.stopping || !native_motion_file)
         return;
+    HAPTime now = HAPPlatformClockGetCurrent();
+
+    // Optionally monitor /tmp/night_vision.status for day<->night IR transition suppression.
+    if (native_nv_status_file) {
+        int nfd = open(native_nv_status_file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (nfd >= 0) {
+            char nvbuf[256];
+            ssize_t nn = read(nfd, nvbuf, sizeof nvbuf);
+            close(nfd);
+            bool is_night = false;
+            if (nn > 0 && motion_parse_nv_status(nvbuf, (size_t)nn, &is_night))
+                motion_filter_observe_nv(&cam.motion_filter, true, is_night, (uint64_t)now);
+        }
+    }
+
+    bool valid = false;
+    bool active = false;
     int fd = open(native_motion_file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0) {
         char buf[64];
         ssize_t n = read(fd, buf, sizeof buf);
         close(fd);
-        bool active = false;
-        if (n > 0 && motion_parse(buf, (size_t)n, &active) && active != cam.motion_detected) {
-            cam.motion_detected = active;
-            if (cam.server) {
-                HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic *)&motionDetectedChar,
-                                             &motionSensorService, &cameraAccessory);
-            }
+        if (n > 0 && motion_parse(buf, (size_t)n, &active))
+            valid = true;
+    }
+
+    motion_filter_step_t st = motion_filter_step(&cam.motion_filter, valid, active, (uint64_t)now);
+    if (st.motion_changed) {
+        fprintf(stderr, "[hap] motion detected=%d raw=%d trig=%u cool=%u ir=%u stale=%u\n",
+                cam.motion_filter.reported_active ? 1 : 0,
+                cam.motion_filter.raw_active ? 1 : 0,
+                cam.motion_filter.triggers,
+                cam.motion_filter.suppressed_cooldown,
+                cam.motion_filter.suppressed_ir,
+                cam.motion_filter.cleared_stale);
+        if (cam.server) {
+            HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic *)&motionDetectedChar,
+                                         &motionSensorService, &cameraAccessory);
         }
     }
-    (void)HAPPlatformTimerRegister(&cam.motion_timer, HAPPlatformClockGetCurrent() + 250, motion_tick, NULL);
+    if (st.active_changed && cam.server) {
+        HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic *)&motionStatusActiveChar,
+                                     &motionSensorService, &cameraAccessory);
+    }
+    if (st.fault_changed) {
+        fprintf(stderr, "[hap] motion sensor_active=%d fault=%d\n",
+                cam.motion_filter.sensor_active ? 1 : 0,
+                cam.motion_filter.sensor_fault ? 1 : 0);
+        if (cam.server) {
+            HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic *)&motionStatusFaultChar,
+                                         &motionSensorService, &cameraAccessory);
+        }
+    }
+    (void)HAPPlatformTimerRegister(&cam.motion_timer, now + 250, motion_tick, NULL);
+}
+
+static unsigned count_active_streams(void) {
+    unsigned n = 0;
+    for (int i = 0; i < 2; ++i)
+        if (cam.pool.slots[i].playing) n++;
+    return n;
+}
+
+static void shed_homekit_streams(bool all, const char *reason) {
+    bool dropped_any = false;
+    if (all) {
+        for (int i = 0; i < 2; ++i) {
+            if (cam.pool.slots[i].owner) {
+                stream_slot *s = &cam.pool.slots[i];
+                uint64_t owner = s->owner;
+                uint8_t sid[16];
+                memcpy(sid, s->id, 16);
+                if (end_stream(&cam.pool, owner, sid))
+                    dropped_any = true;
+            }
+            if (cam.pending[i].valid)
+                clear_pending(i);
+        }
+    } else if (count_active_streams() >= 2) {
+        // Shed the secondary stream (prefer svc_idx == 1, else slot 1) while preserving primary stream.
+        int victim = -1;
+        for (int i = 1; i >= 0; --i) {
+            stream_slot *s = &cam.pool.slots[i];
+            if (s->playing && s->transport && ((cam_transport_t *)s->transport)->svc_idx == 1) {
+                victim = i;
+                break;
+            }
+        }
+        if (victim < 0 && cam.pool.slots[1].playing)
+            victim = 1;
+        if (victim >= 0) {
+            stream_slot *s = &cam.pool.slots[victim];
+            uint64_t owner = s->owner;
+            uint8_t sid[16];
+            memcpy(sid, s->id, 16);
+            if (end_stream(&cam.pool, owner, sid))
+                dropped_any = true;
+        }
+    }
+    if (dropped_any) {
+        update_frame_timer();
+        fprintf(stderr, "[hap] resource-guard shed=%s reason=%s cpu=%u%% memfree=%ukB rss=%ukB dvr_txq=%uB\n",
+                all ? "all" : "secondary", reason ? reason : "pressure",
+                cam.rg.last_cpu_pct, cam.rg.last_mem_free_kb, cam.rg.last_hap_rss_kb,
+                cam.rg.last_dvr_txq_b);
+    }
 }
 
 static void sweep_tick(HAPPlatformTimerRef timer, void *ctx) {
@@ -1001,16 +1730,21 @@ static void sweep_tick(HAPPlatformTimerRef timer, void *ctx) {
         return;
     HAPTime now = HAPPlatformClockGetCurrent();
     sweep(&cam.pool, 0, now);
+    for (int i = 0; i < 2; i++)
+        if (cam.transports[i].in_use) video_window(&cam.transports[i], now, false);
     // Release idle speaker grant after 1000 ms without inbound talkback packets
     for (int i = 0; i < 2; ++i) {
         stream_slot *s = &cam.pool.slots[i];
         if (s->playing && s->speaker && s->transport) {
             cam_transport_t *t = (cam_transport_t *)s->transport;
-            if (now >= t->last_talk_ms + 1000) {
+            if (now >= t->last_talk_ms + 1000 && t->talk_pacer.count == 0) {
+                talk_pace_stop(t);
+                talk_pacer_clear(&t->talk_pacer);
                 log_talkback_stats(t, "idle");
                 (void)talk(&cam.pool, s->owner, s->id, false);
                 t->talk.start = true;
                 t->talk_pcm8_len = 0;
+                t->talk_have_prev = false;
             }
         }
     }
@@ -1021,7 +1755,37 @@ static void sweep_tick(HAPPlatformTimerRef timer, void *ctx) {
             raise_streaming_status(i);
         }
     }
-    (void)HAPPlatformTimerRegister(&cam.sweep_timer, now + 1000, sweep_tick, NULL);
+    // Optional DVR/system resource protection guard (sheds HomeKit streams before hard limits)
+    if (cam.rg.enabled) {
+        rg_decision_t rgd = resource_guard_tick(&cam.rg, (uint64_t)now);
+        if (rgd.sampled && rgd.level_changed) {
+            bool prev_all = cam.rg_shed_all;
+            cam.rg_shed_all = (rgd.level == RG_LEVEL_SHED_ALL);
+            cam.rg_shed_secondary = (rgd.level >= RG_LEVEL_SHED_SECONDARY);
+            fprintf(stderr, "[hap] resource-guard level=%d reason=%s cpu=%u%% memfree=%ukB rss=%ukB dvr_txq=%uB\n",
+                    (int)rgd.level, rgd.reason ? rgd.reason : "ok",
+                    cam.rg.last_cpu_pct, cam.rg.last_mem_free_kb, cam.rg.last_hap_rss_kb,
+                    cam.rg.last_dvr_txq_b);
+            if (rgd.level == RG_LEVEL_SHED_ALL) {
+                shed_homekit_streams(true, rgd.reason);
+                raise_streaming_status(0);
+                raise_streaming_status(1);
+            } else if (rgd.level == RG_LEVEL_SHED_SECONDARY) {
+                shed_homekit_streams(false, rgd.reason);
+                if (prev_all) {
+                    raise_streaming_status(0);
+                    raise_streaming_status(1);
+                }
+            } else if (prev_all) {
+                raise_streaming_status(0);
+                raise_streaming_status(1);
+            }
+        }
+    }
+    uint32_t sweep_step = 1000u;
+    if (cam.rg.enabled && cam.rg.cfg.sample_interval_ms > 0 && cam.rg.cfg.sample_interval_ms < sweep_step)
+        sweep_step = cam.rg.cfg.sample_interval_ms;
+    (void)HAPPlatformTimerRegister(&cam.sweep_timer, now + sweep_step, sweep_tick, NULL);
 }
 
 // ---- POST /resource JPEG snapshot handler (called only on verified encrypted HAP sessions) ----
@@ -1080,7 +1844,7 @@ static int service_index(const HAPService *svc) {
 }
 
 static uint8_t current_streaming_status(int svc_idx) {
-    if (!cam.active[svc_idx])
+    if (!cam.active[svc_idx] || cam.rg_shed_all)
         return 2; // Unavailable
     for (int i = 0; i < 2; ++i) {
         if (cam.transports[i].in_use && cam.transports[i].svc_idx == svc_idx)
@@ -1171,6 +1935,10 @@ static HAPError handle_supported_video_read(HAPAccessoryServerRef *server,
     HAPTLVWriterCreate(&cw, cfg_buf, sizeof cfg_buf);
     err = append_u8(&cw, 0x01, 0x00); // H.264
     if (!err) err = append_tlv(&cw, 0x02, pbytes, plen);
+    if (native_rtsp_1080p) {
+        if (!err) err = append_video_attr(&cw, 1920, 1080, 30);
+        if (!err) err = append_sep(&cw);
+    }
     if (!err) err = append_video_attr(&cw, 1280, 720, 30);
     if (!err) err = append_sep(&cw);
     if (!err) err = append_video_attr(&cw, 640, 360, 30);
@@ -1189,15 +1957,18 @@ static HAPError handle_supported_audio_read(HAPAccessoryServerRef *server,
     (void)server;
     (void)req;
     (void)ctx;
-    // Matches HAP-NodeJS / Scrypted / Aqara G3: 1-byte CodecType (Opus = 0x03), 16 kHz & 24 kHz VBR.
+    // Default: 1-byte CodecType (Opus = 0x03), 16 kHz & 24 kHz VBR.
+    // Opt-in --audio-16k-only advertises 16 kHz only for controlled hardware A/B comparison.
     uint8_t params_buf[32];
     HAPTLVWriterRef pw;
     HAPTLVWriterCreate(&pw, params_buf, sizeof params_buf);
     HAPError err = append_u8(&pw, 0x01, 0x01); // 1 channel
     if (!err) err = append_u8(&pw, 0x02, 0x00); // Variable bitrate
     if (!err) err = append_u8(&pw, 0x03, 0x01); // 16 kHz
-    if (!err) err = append_sep(&pw);
-    if (!err) err = append_u8(&pw, 0x03, 0x02); // 24 kHz
+    if (!native_audio_16k_only) {
+        if (!err) err = append_sep(&pw);
+        if (!err) err = append_u8(&pw, 0x03, 0x02); // 24 kHz
+    }
     if (err) return err;
     void *pbytes = NULL;
     size_t plen = 0;
@@ -1369,7 +2140,8 @@ static HAPError handle_setup_endpoints_write(HAPAccessoryServerRef *server,
         return kHAPError_None;
     }
 
-    if (current_streaming_status(svc_idx) != 0) {
+    if (current_streaming_status(svc_idx) != 0 ||
+        (cam.rg_shed_secondary && count_active_streams() >= 1)) {
         p->status = 1; // Busy
         return kHAPError_None;
     }
@@ -1465,8 +2237,83 @@ static HAPError handle_setup_endpoints_read(HAPAccessoryServerRef *server,
     return err;
 }
 
-static void parse_selected_video_rtp(const uint8_t *bytes, size_t len,
-                                     uint8_t *pt, uint16_t *mtu, uint32_t *rtcp_ms) {
+typedef struct {
+    uint16_t width, height;
+    uint8_t fps;
+    bool has_res, has_fps, has_pt, has_mtu, has_rtcp, has_vbr;
+} video_request;
+
+static void classify_video_start(cam_transport_t *t, const video_request *attrs, uint16_t vbr) {
+    t->req_width = attrs->has_res ? attrs->width : 0;
+    t->req_height = attrs->has_res ? attrs->height : 0;
+    t->req_fps = attrs->has_fps ? attrs->fps : 0;
+    t->live_ref_vbr = 0;
+    if (t->req_width > 0 && t->req_width <= 640u) {
+        t->video_mode = HK_VMODE_PREVIEW;
+    } else if (t->req_width >= 1280u) {
+        if (vbr > 0 && vbr <= 200u) {
+            t->video_mode = HK_VMODE_CONSTRAINED;
+        } else {
+            t->video_mode = HK_VMODE_LIVE;
+            t->live_ref_vbr = vbr;
+        }
+    } else if (vbr > 0 && vbr <= 200u) {
+        t->video_mode = HK_VMODE_PREVIEW;
+    } else {
+        t->video_mode = HK_VMODE_LIVE;
+        t->live_ref_vbr = vbr;
+    }
+}
+
+static void classify_video_reconfigure(cam_transport_t *t, const video_request *attrs, uint16_t vbr) {
+    if (attrs->has_res) {
+        t->req_width = attrs->width;
+        t->req_height = attrs->height;
+    }
+    if (attrs->has_fps)
+        t->req_fps = attrs->fps;
+    if (attrs->has_vbr && vbr > 0)
+        t->video_max_bitrate = vbr;
+
+    if (attrs->has_res && t->req_width <= 640u) {
+        if (t->video_mode != HK_VMODE_PREVIEW)
+            t->video_mode = HK_VMODE_LOW_RES;
+        return;
+    }
+    if (t->req_width >= 1280u) {
+        uint16_t ref = t->live_ref_vbr ? t->live_ref_vbr : 299u;
+        uint16_t cur = t->video_max_bitrate;
+        if (attrs->has_vbr && cur > 0) {
+            if (cur >= ref || (t->live_ref_vbr == 0 && cur > 200u)) {
+                t->video_mode = HK_VMODE_LIVE;
+                if (cur > t->live_ref_vbr) t->live_ref_vbr = cur;
+            } else {
+                t->video_mode = HK_VMODE_CONSTRAINED;
+            }
+        } else if (attrs->has_res) {
+            if (cur == 0 || cur >= ref || (t->live_ref_vbr == 0 && cur > 200u))
+                t->video_mode = HK_VMODE_LIVE;
+            else
+                t->video_mode = HK_VMODE_CONSTRAINED;
+        }
+        return;
+    }
+    // Controller omitted resolution in both START and RECONFIGURE: preserve session-origin context.
+    if (attrs->has_vbr && vbr > 0) {
+        if (vbr > 200u) {
+            t->video_mode = HK_VMODE_LIVE;
+            if (vbr > t->live_ref_vbr) t->live_ref_vbr = vbr;
+        } else if (t->video_mode == HK_VMODE_LIVE || t->video_mode == HK_VMODE_CONSTRAINED) {
+            t->video_mode = HK_VMODE_CONSTRAINED;
+        } else {
+            t->video_mode = HK_VMODE_PREVIEW;
+        }
+    }
+}
+
+static void parse_selected_video_rtp(const uint8_t *bytes, size_t len, video_request *attrs,
+                                     uint8_t *pt, uint16_t *mtu, uint32_t *rtcp_ms,
+                                     uint16_t *max_bitrate_kbps) {
     HAPTLVReaderRef r;
     HAPTLVReaderCreate(&r, (void *)bytes, len);
     for (;;) {
@@ -1474,7 +2321,20 @@ static void parse_selected_video_rtp(const uint8_t *bytes, size_t len,
         HAPTLV tlv;
         if (HAPTLVReaderGetNext(&r, &found, &tlv) != kHAPError_None || !found)
             break;
-        if (tlv.type == 0x04) { // Video RTP Parameters
+        if (tlv.type == 0x03) {
+            HAPTLVReaderRef ar;
+            HAPTLVReaderCreate(&ar, (void *)tlv.value.bytes, tlv.value.numBytes);
+            HAPTLV a;
+            bool got_w = false, got_h = false;
+            while (HAPTLVReaderGetNext(&ar, &found, &a) == kHAPError_None && found) {
+                const uint8_t *v = a.value.bytes;
+                if (a.type == 1 && a.value.numBytes == 2) { attrs->width = read_le16(v); got_w = true; }
+                if (a.type == 2 && a.value.numBytes == 2) { attrs->height = read_le16(v); got_h = true; }
+                if (a.type == 3 && a.value.numBytes == 1) { attrs->fps = v[0]; attrs->has_fps = true; }
+            }
+            if (got_w && got_h && attrs->width > 0 && attrs->height > 0)
+                attrs->has_res = true;
+        } else if (tlv.type == 0x04) { // Video RTP Parameters
             HAPTLVReaderRef rr;
             HAPTLVReaderCreate(&rr, (void *)tlv.value.bytes, tlv.value.numBytes);
             for (;;) {
@@ -1484,18 +2344,27 @@ static void parse_selected_video_rtp(const uint8_t *bytes, size_t len,
                     break;
                 const uint8_t *v = (const uint8_t *)rt.value.bytes;
                 if (rt.type == 0x01 && rt.value.numBytes == 1) {
-                    if (v[0] >= 96 && v[0] <= 127)
+                    if (v[0] >= 96 && v[0] <= 127) {
                         *pt = v[0];
+                        attrs->has_pt = true;
+                    }
+                } else if (rt.type == 0x03 && rt.value.numBytes == 2 && max_bitrate_kbps) {
+                    *max_bitrate_kbps = read_le16(v);
+                    attrs->has_vbr = true;
                 } else if (rt.type == 0x04 && rt.value.numBytes == 4) {
                     uint32_t bits = read_le32(v);
                     float sec = 0.5f;
                     memcpy(&sec, &bits, sizeof sec);
-                    if (sec >= 0.5f && sec <= 10.0f)
+                    if (sec >= 0.5f && sec <= 10.0f) {
                         *rtcp_ms = (uint32_t)(sec * 1000.0f);
+                        attrs->has_rtcp = true;
+                    }
                 } else if (rt.type == 0x05 && rt.value.numBytes == 2) {
                     uint16_t m = read_le16(v);
-                    if (m >= 256 && m <= PACKET_LIMIT - 20)
+                    if (m >= 256 && m <= PACKET_LIMIT - 20) {
                         *mtu = m;
+                        attrs->has_mtu = true;
+                    }
                 }
             }
         }
@@ -1595,6 +2464,8 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
     uint8_t cmd = 0xff;
     uint8_t video_pt = 99;
     uint16_t video_mtu = 1378;
+    uint16_t video_max_bitrate = 0;
+    video_request attrs = {0};
     uint32_t rtcp_ms = 500;
     uint8_t audio_pt = 110;
     uint8_t audio_ptime = 20;
@@ -1633,8 +2504,8 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
                 }
             }
         } else if (tlv.type == 0x02) { // Selected Video Parameters
-            parse_selected_video_rtp((const uint8_t *)tlv.value.bytes, tlv.value.numBytes,
-                                     &video_pt, &video_mtu, &rtcp_ms);
+            parse_selected_video_rtp((const uint8_t *)tlv.value.bytes, tlv.value.numBytes, &attrs,
+                                     &video_pt, &video_mtu, &rtcp_ms, &video_max_bitrate);
         } else if (tlv.type == 0x03) { // Selected Audio Parameters
             parse_selected_audio_rtp((const uint8_t *)tlv.value.bytes, tlv.value.numBytes,
                                      &audio_pt, &audio_ptime, &audio_sample_rate, &audio_rtcp_ms);
@@ -1686,13 +2557,26 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
         t->remote_audio = p->remote_audio;
         t->local_video_ssrc = p->acc_video_ssrc;
         t->local_audio_ssrc = p->acc_audio_ssrc;
+        t->video_max_bitrate = video_max_bitrate;
+        classify_video_start(t, &attrs, video_max_bitrate);
+        t->window_start = HAPPlatformClockGetCurrent();
         t->audio_pt = audio_pt;
         t->audio_ptime = audio_ptime;
         t->audio_sample_rate = audio_sample_rate;
         t->audio_seq = 1;
-        fprintf(stderr, "[hap] stream start: svc=%d vpt=%u mtu=%u apt=%u sr=%u ptime=%u hd=%d\n",
-                svc_idx, (unsigned)video_pt, (unsigned)video_mtu, (unsigned)audio_pt,
-                (unsigned)audio_sample_rate, (unsigned)audio_ptime, native_half_duplex_talk ? 1 : 0);
+        talk_pacer_init(&t->talk_pacer, TALK_PACER_DEFAULT_PREFILL);
+        t->talk_pacer.burst_recovery = native_burst_talk;
+        if (native_burst_talk) talk_rx_enable(t->audio_fd, &t->rx);
+        if (native_burst_talk || native_rtsp_1080p)
+            fprintf(stderr, "[hap] video-request svc=%d requested=%ux%u fps=%u hint=%u mode=%s\n",
+                    svc_idx, (unsigned)t->req_width, (unsigned)t->req_height,
+                    (unsigned)t->req_fps, (unsigned)t->video_max_bitrate,
+                    hk_vmode_name(t->video_mode));
+        fprintf(stderr,
+                "[hap] stream start: svc=%d vpt=%u mtu=%u vbr=%u apt=%u sr=%u ptime=%u hd=%d a16k=%d\n",
+                svc_idx, (unsigned)video_pt, (unsigned)video_mtu, (unsigned)video_max_bitrate,
+                (unsigned)audio_pt, (unsigned)audio_sample_rate, (unsigned)audio_ptime,
+                native_half_duplex_talk ? 1 : 0, native_audio_16k_only ? 1 : 0);
         t->talk.ssrc = random_nonzero_u32();
         t->talk.sequence = (uint16_t)random_nonzero_u32();
         t->talk.timestamp = random_nonzero_u32();
@@ -1758,16 +2642,37 @@ static HAPError handle_selected_rtp_write(HAPAccessoryServerRef *server,
             cam_transport_t *t = (cam_transport_t *)s->transport;
             if (cmd == 2) {
                 t->suspended = true;
+                t->video_cur.active = false;
+                talk_pace_stop(t);
+                talk_pacer_clear(&t->talk_pacer);
                 if (s->speaker)
                     (void)talk(&cam.pool, owner, sid, false);
                 t->talk.start = true;
                 t->talk_pcm8_len = 0;
+                t->talk_have_prev = false;
             } else if (cmd == 3) {
                 t->suspended = false;
+                t->video_cur.active = false;
                 s->video.synced = false;
             } else if (cmd == 4) {
-                s->video.mtu = video_mtu;
-                t->rtcp_interval_ms = rtcp_ms;
+                video_window(t, HAPPlatformClockGetCurrent(), true);
+                uint16_t prev_w = t->req_width;
+                uint16_t prev_h = t->req_height;
+                hk_video_mode_t prev_mode = t->video_mode;
+                if (attrs.has_mtu)
+                    s->video.mtu = video_mtu;
+                if (attrs.has_rtcp)
+                    t->rtcp_interval_ms = rtcp_ms;
+                classify_video_reconfigure(t, &attrs, video_max_bitrate);
+                if (attrs.has_res || t->req_width != prev_w || t->req_height != prev_h ||
+                    t->video_mode != prev_mode)
+                    t->sps_logged = false;
+                if (native_burst_talk || native_rtsp_1080p)
+                    fprintf(stderr, "[hap] reconfigure svc=%d requested=%ux%u fps=%u hint=%u mode=%s\n",
+                            svc_idx, (unsigned)t->req_width, (unsigned)t->req_height,
+                            (unsigned)t->req_fps, (unsigned)t->video_max_bitrate,
+                            hk_vmode_name(t->video_mode));
+                update_frame_timer();
             }
             cam.selected_len[svc_idx] = slen;
             return kHAPError_None;
@@ -1866,9 +2771,12 @@ static HAPError handle_speaker_mute_write(HAPAccessoryServerRef *server,
                 if (s->playing && s->speaker)
                     (void)talk(&cam.pool, s->owner, s->id, false);
                 if (cam.transports[i].in_use) {
+                    talk_pace_stop(&cam.transports[i]);
+                    talk_pacer_clear(&cam.transports[i].talk_pacer);
                     log_talkback_stats(&cam.transports[i], "mute");
                     cam.transports[i].talk.start = true;
                     cam.transports[i].talk_pcm8_len = 0;
+                    cam.transports[i].talk_have_prev = false;
                 }
             }
         }
@@ -1907,7 +2815,40 @@ static HAPError handle_motion_detected_read(HAPAccessoryServerRef *server,
     (void)server;
     (void)req;
     (void)ctx;
-    *value = cam.motion_detected;
+    *value = cam.motion_filter.reported_active;
+    return kHAPError_None;
+}
+
+static HAPError handle_motion_name_read(HAPAccessoryServerRef *server,
+                                        const HAPStringCharacteristicReadRequest *req,
+                                        char *value, size_t maxValueBytes, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    static const char kName[] = "Motion";
+    if (sizeof kName > maxValueBytes)
+        return kHAPError_OutOfResources;
+    memcpy(value, kName, sizeof kName);
+    return kHAPError_None;
+}
+
+static HAPError handle_motion_status_active_read(HAPAccessoryServerRef *server,
+                                                 const HAPBoolCharacteristicReadRequest *req,
+                                                 bool *value, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    *value = cam.motion_filter.sensor_active;
+    return kHAPError_None;
+}
+
+static HAPError handle_motion_status_fault_read(HAPAccessoryServerRef *server,
+                                                const HAPUInt8CharacteristicReadRequest *req,
+                                                uint8_t *value, void *ctx) {
+    (void)server;
+    (void)req;
+    (void)ctx;
+    *value = cam.motion_filter.sensor_fault ? 1u : 0u;
     return kHAPError_None;
 }
 
@@ -2054,17 +2995,52 @@ static const HAPBoolCharacteristic motionDetectedChar = {
     .callbacks = { .handleRead = handle_motion_detected_read }
 };
 
+static const HAPStringCharacteristic motionNameChar = {
+    .format = kHAPCharacteristicFormat_String,
+    .iid = kIID_MotionSensor_Name,
+    .characteristicType = &kHAPCharacteristicType_Name,
+    .debugDescription = kHAPCharacteristicDebugDescription_Name,
+    .properties = { .readable = true },
+    .constraints = { .maxLength = 64 },
+    .callbacks = { .handleRead = handle_motion_name_read }
+};
+
+static const HAPBoolCharacteristic motionStatusActiveChar = {
+    .format = kHAPCharacteristicFormat_Bool,
+    .iid = kIID_MotionSensor_StatusActive,
+    .characteristicType = &kHAPCharacteristicType_StatusActive,
+    .debugDescription = kHAPCharacteristicDebugDescription_StatusActive,
+    .properties = { .readable = true, .supportsEventNotification = true },
+    .callbacks = { .handleRead = handle_motion_status_active_read }
+};
+
+static const HAPUInt8Characteristic motionStatusFaultChar = {
+    .format = kHAPCharacteristicFormat_UInt8,
+    .iid = kIID_MotionSensor_StatusFault,
+    .characteristicType = &kHAPCharacteristicType_StatusFault,
+    .debugDescription = kHAPCharacteristicDebugDescription_StatusFault,
+    .properties = { .readable = true, .supportsEventNotification = true },
+    .constraints = { .minimumValue = 0, .maximumValue = 1, .stepValue = 1 },
+    .callbacks = { .handleRead = handle_motion_status_fault_read }
+};
+
 static const HAPService motionSensorService = {
     .iid = kIID_MotionSensor,
     .serviceType = &kHAPServiceType_MotionSensor,
     .debugDescription = kHAPServiceDebugDescription_MotionSensor,
-    .characteristics = (const HAPCharacteristic *const[]) { &motionDetectedChar, NULL }
+    .characteristics = (const HAPCharacteristic *const[]) {
+        &motionDetectedChar,
+        &motionNameChar,
+        &motionStatusActiveChar,
+        &motionStatusFaultChar,
+        NULL
+    }
 };
 
 static HAPAccessory cameraAccessory = {
     .aid = 1,
     .category = kHAPAccessoryCategory_IPCameras,
-    .name = "Nest Native Cam",
+    .name = native_name,
     .manufacturer = "Native Lab",
     .model = "A0005 Cam",
     .serialNumber = native_serial,
@@ -2167,6 +3143,7 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
             fputs("Native HAP camera stopped: invalid or unsafe RTSP/snapshot config\n", stderr);
             exit(1);
         }
+        rtsp_client_set_video_drain(cam_video_has_pending, cam_video_drain_step, NULL);
         if (!init_opus_encoder()) {
             fputs("Native HAP camera stopped: opus_encoder_create failed\n", stderr);
             exit(1);
@@ -2181,6 +3158,33 @@ void AppCreate(HAPAccessoryServerRef *server, HAPPlatformKeyValueStoreRef keyVal
         opus_decoder_ctl(cam.opus_dec, OPUS_SET_COMPLEXITY(0));
     }
     (void)HAPPlatformTimerRegister(&cam.sweep_timer, HAPPlatformClockGetCurrent() + 1000, sweep_tick, NULL);
+    {
+        motion_filter_cfg_t mcfg = {
+            .debounce_ms = native_motion_debounce_ms,
+            .hold_ms = native_motion_hold_ms,
+            .cooldown_ms = native_motion_cooldown_ms,
+            .ir_suppress_ms = native_nv_status_file ? 3000u : 0u,
+            .clear_stale_ms = 3000u,
+            .fault_ms = 5000u,
+        };
+        motion_filter_init(&cam.motion_filter, &mcfg);
+    }
+    if (native_resource_guard) {
+        rg_cfg_t rcfg = {
+            .sample_interval_ms = native_guard_interval_ms ? native_guard_interval_ms : 5000u,
+            .soft_cpu_pct = 75u,
+            .hard_cpu_pct = 85u,
+            .recover_cpu_pct = 70u,
+            .soft_memfree_kb = 73728u,
+            .hard_memfree_kb = 65536u,
+            .hard_hap_rss_kb = 16384u,
+            .soft_dvr_txq_b = 100000u,
+            .hard_dvr_txq_b = 150000u,
+            .recover_dvr_txq_b = 80000u,
+            .cooldown_ms = native_guard_cooldown_ms ? native_guard_cooldown_ms : 20000u,
+        };
+        resource_guard_init(&cam.rg, &rcfg, native_guard_proc, native_has_dvr_ip, native_dvr_ip);
+    }
     if (native_motion_file) {
         (void)HAPPlatformTimerRegister(&cam.motion_timer, HAPPlatformClockGetCurrent() + 50, motion_tick, NULL);
     }

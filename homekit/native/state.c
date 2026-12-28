@@ -30,12 +30,26 @@
 struct in_addr bind_ip;
 uint16_t native_port = NATIVE_HAP_PORT;
 char native_serial[13];
+char native_name[32] = "Nest Native Cam";
 const char *native_rtsp_conf;
 const char *native_motion_file;
+const char *native_nv_status_file;
+uint32_t native_motion_debounce_ms;
+uint32_t native_motion_hold_ms;
+uint32_t native_motion_cooldown_ms;
 bool native_half_duplex_talk;
+bool native_burst_talk;
+bool native_rtsp_1080p;
+bool native_audio_16k_only;
+bool native_resource_guard;
+bool native_has_dvr_ip;
+struct in_addr native_dvr_ip;
+const char *native_guard_proc;
+uint32_t native_guard_interval_ms;
+uint32_t native_guard_cooldown_ms;
 static int dir = -1;
 static int orig_cwd = -1;
-static bool initialize, enroll;
+static bool initialize, enroll, show_setup_id;
 static const char *seed_file_path;
 static bool has_host_seed;
 static uint8_t host_seed_buf[NATIVE_SEED_BYTES];
@@ -524,12 +538,37 @@ HAPError HAPPlatformKeyValueStorePurgeDomain(HAPPlatformKeyValueStoreRef s, uint
 
 static void stop(int sig) { stopping = 1; }
 
+static uint32_t parse_u32_range(const char *s, uint32_t lo, uint32_t hi, const char *err) {
+    require(s && s[0] >= '0' && s[0] <= '9', err);
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    require(end && *end == '\0' && v >= lo && v <= hi, err);
+    return (uint32_t)v;
+}
+
+static bool is_private_ipv4(struct in_addr addr) {
+    uint32_t ip = ntohl(addr.s_addr);
+    return ip == 0x7f000001u || (ip >> 24) == 10u || (ip >> 20) == 0xac1u || (ip >> 16) == 0xc0a8u;
+}
+
+static void set_accessory_name(const char *s) {
+    require(s && s[0], "invalid --name");
+    size_t n = strlen(s);
+    require(n < sizeof native_name, "name too long");
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        require(c >= 0x20 && c <= 0x7e, "non-printable --name");
+    }
+    memcpy(native_name, s, n + 1);
+}
+
 void native_open(int argc, char **argv) {
     require(argc >= 3,
-            "usage: nest-hap NEW_DIRECTORY --init [--seed-file FILE] | DIRECTORY PRIVATE_IPV4 [--enroll] [--rtsp FILE] [--motion-file FILE] [--seed-file FILE] [--half-duplex-talk]");
+            "usage: nest-hap NEW_DIRECTORY --init [--seed-file FILE] | DIRECTORY --show-setup-id | DIRECTORY PRIVATE_IPV4 [--enroll] [--rtsp FILE [--rtsp-1080p]] [--motion-file FILE] [--nv-status-file FILE] [--motion-debounce-ms MS] [--motion-hold-ms MS] [--motion-cooldown-ms MS] [--resource-guard] [--dvr-ip IPV4] [--name NAME] [--seed-file FILE] [--half-duplex-talk] [--burst-talk] [--audio-16k-only]");
     umask(077);
     require(!setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0}), "core limit");
     initialize = !strcmp(argv[2], "--init");
+    show_setup_id = !strcmp(argv[2], "--show-setup-id");
     if (initialize) {
         for (int i = 3; i < argc; ++i) {
             if (!strcmp(argv[i], "--seed-file") && i + 1 < argc) {
@@ -539,6 +578,8 @@ void native_open(int argc, char **argv) {
                 require(false, "unknown or incomplete option");
             }
         }
+    } else if (show_setup_id) {
+        require(argc == 3, "unexpected arguments with --show-setup-id");
     } else {
         for (int i = 3; i < argc; ++i) {
             if (!strcmp(argv[i], "--enroll")) {
@@ -547,17 +588,46 @@ void native_open(int argc, char **argv) {
                 native_rtsp_conf = argv[++i];
             } else if (!strcmp(argv[i], "--motion-file") && i + 1 < argc) {
                 native_motion_file = argv[++i];
+            } else if (!strcmp(argv[i], "--nv-status-file") && i + 1 < argc) {
+                native_nv_status_file = argv[++i];
+            } else if (!strcmp(argv[i], "--motion-debounce-ms") && i + 1 < argc) {
+                native_motion_debounce_ms = parse_u32_range(argv[++i], 0, 30000, "invalid --motion-debounce-ms");
+            } else if (!strcmp(argv[i], "--motion-hold-ms") && i + 1 < argc) {
+                native_motion_hold_ms = parse_u32_range(argv[++i], 0, 300000, "invalid --motion-hold-ms");
+            } else if (!strcmp(argv[i], "--motion-cooldown-ms") && i + 1 < argc) {
+                native_motion_cooldown_ms = parse_u32_range(argv[++i], 0, 600000, "invalid --motion-cooldown-ms");
+            } else if (!strcmp(argv[i], "--resource-guard")) {
+                native_resource_guard = true;
+            } else if (!strcmp(argv[i], "--dvr-ip") && i + 1 < argc) {
+                require(inet_pton(AF_INET, argv[++i], &native_dvr_ip) == 1 && is_private_ipv4(native_dvr_ip),
+                        "private IPv4 required for --dvr-ip");
+                native_has_dvr_ip = true;
+            } else if (!strcmp(argv[i], "--guard-proc") && i + 1 < argc) {
+                native_guard_proc = argv[++i];
+            } else if (!strcmp(argv[i], "--guard-interval-ms") && i + 1 < argc) {
+                native_guard_interval_ms = parse_u32_range(argv[++i], 100, 60000, "invalid --guard-interval-ms");
+            } else if (!strcmp(argv[i], "--guard-cooldown-ms") && i + 1 < argc) {
+                native_guard_cooldown_ms = parse_u32_range(argv[++i], 200, 300000, "invalid --guard-cooldown-ms");
+            } else if (!strcmp(argv[i], "--name") && i + 1 < argc) {
+                set_accessory_name(argv[++i]);
             } else if (!strcmp(argv[i], "--seed-file") && i + 1 < argc) {
                 require(!seed_file_path, "duplicate --seed-file");
                 seed_file_path = argv[++i];
             } else if (!strcmp(argv[i], "--half-duplex-talk")) {
                 native_half_duplex_talk = true;
+            } else if (!strcmp(argv[i], "--burst-talk")) {
+                native_burst_talk = true;
+            } else if (!strcmp(argv[i], "--rtsp-1080p")) {
+                native_rtsp_1080p = true;
+            } else if (!strcmp(argv[i], "--audio-16k-only")) {
+                native_audio_16k_only = true;
             } else {
                 require(false, "unknown or incomplete option");
             }
         }
     }
 
+    require(!native_rtsp_1080p || native_rtsp_conf, "--rtsp-1080p requires --rtsp");
     orig_cwd = open(".", O_RDONLY | O_DIRECTORY);
     require(orig_cwd >= 0, "working directory");
 
@@ -573,15 +643,15 @@ void native_open(int argc, char **argv) {
     dir = open(argv[1], O_DIRECTORY | O_NOFOLLOW | O_RDONLY);
     struct stat st;
     require(dir >= 0 && !fstat(dir, &st) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0700 &&
-                !flock(dir, LOCK_EX | LOCK_NB) && !fchdir(dir),
+                !flock(dir, show_setup_id ? (LOCK_SH | LOCK_NB) : (LOCK_EX | LOCK_NB)) && !fchdir(dir),
             "unsafe or busy private directory");
     if (initialize)
         return;
 
-    require(inet_pton(AF_INET, argv[2], &bind_ip) == 1, "IPv4 required");
-    uint32_t ip = ntohl(bind_ip.s_addr);
-    require(ip == 0x7f000001 || ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8,
-            "private IPv4 required");
+    if (!show_setup_id) {
+        require(inet_pton(AF_INET, argv[2], &bind_ip) == 1 && is_private_ipv4(bind_ip),
+                "private IPv4 required");
+    }
     int fd = open("state", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     require(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
                 st.st_uid == geteuid() && (st.st_mode & 0777) == 0600 && st.st_size == sizeof state,
@@ -594,6 +664,22 @@ void native_open(int argc, char **argv) {
         require(state.entries[i].length <= 400, "invalid entry");
     for (size_t i = 0; i < 6; ++i)
         snprintf(native_serial + 2 * i, 3, "%02X", state.serial[i]);
+
+    if (show_setup_id) {
+        Entry *sid_e = find(kSDKKeyValueStoreDomain_Provisioning,
+                            kSDKKeyValueStoreKey_Provisioning_SetupID);
+        require(sid_e && sid_e->length >= 4, "missing setup id");
+        char sid_str[5];
+        memcpy(sid_str, sid_e->value, 4);
+        sid_str[4] = '\0';
+        unsigned pairings = 0;
+        for (size_t i = 0; i < 48; ++i)
+            if (state.entries[i].used && state.entries[i].domain == kHAPKeyValueStoreDomain_Pairings)
+                pairings++;
+        printf("serial=%s setup_id=%s pairings=%u\n", native_serial, sid_str, pairings);
+        if (orig_cwd >= 0) close(orig_cwd);
+        exit(0);
+    }
 
     // Clean up any leftover atomic temp seed file from an interrupted prior rotation.
     (void)unlink("drbg.seed.new");

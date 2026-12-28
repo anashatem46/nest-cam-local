@@ -53,7 +53,7 @@ sleep 60 & P_RTSP=$!
 sleep 60 & P_ONVIF=$!
 LOG1="/tmp/t1.out"
 TRIAL_DIR=/tmp/t1 TRIAL_MAX_SECONDS=3 TRIAL_SAMPLE_INTERVAL=1 \
-    /n/trial-supervisor.sh 10.0.0.15 "$P_RTSP" "$P_ONVIF" "" >"$LOG1" 2>&1
+    /n/trial-supervisor.sh 192.0.2.13 "$P_RTSP" "$P_ONVIF" "" >"$LOG1" 2>&1
 grep -q "cleanup reason=timeout-3s" "$LOG1"
 [ ! -e /tmp/t1 ]
 HAP1="$(awk -F= "/launched HAP_PID=/{print \$2}" "$LOG1")"
@@ -71,7 +71,7 @@ LOG2="/tmp/t2.out"
 (
     # Simulate an SSH session launching detached supervisor, then receiving HUP and exiting.
     setsid env TRIAL_DIR=/tmp/t2 TRIAL_MAX_SECONDS=3 TRIAL_SAMPLE_INTERVAL=1 \
-        /n/trial-supervisor.sh 10.0.0.15 "$P_RTSP" "$P_ONVIF" "" \
+        /n/trial-supervisor.sh 192.0.2.13 "$P_RTSP" "$P_ONVIF" "" \
         </dev/null >"$LOG2" 2>&1 &
     SUP_PID=$!
     sleep 1
@@ -110,11 +110,11 @@ run_thresh_case() {
     echo "1000.00 800.00" > "$PROOT/uptime"
     echo "cpu  1000 0 1000 8000 0 0 0 0 0 0" > "$PROOT/stat"
     printf "MemTotal: 135292 kB\nMemFree: 106800 kB\n" > "$PROOT/meminfo"
-    printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0F00000A:022A 0500000A:AD80 01 000000B0:00000000\n" > "$PROOT/net/tcp"
+    printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0D0200C0:022A 0B0200C0:AD80 01 000000B0:00000000\n" > "$PROOT/net/tcp"
 
     # Launch supervisor in background, mirror real HAP_PID into $PROOT, then inject fault
     TRIAL_DIR="$TDIR" TRIAL_PROC="$PROOT" TRIAL_MAX_SECONDS=20 TRIAL_SAMPLE_INTERVAL=1 \
-        /n/trial-supervisor.sh 10.0.0.15 953 1045 0500000A >"$LOG" 2>&1 &
+        /n/trial-supervisor.sh 192.0.2.13 953 1045 0B0200C0 >"$LOG" 2>&1 &
     SUP=$!
 
     # Wait briefly for HAP_PID line
@@ -128,6 +128,7 @@ run_thresh_case() {
     mkdir -p "$PROOT/$HAP"
     ln -s "$TDIR/nest-hap-cam" "$PROOT/$HAP/exe"
     printf "VmRSS:\t2048 kB\n" > "$PROOT/$HAP/status"
+    printf "VmRSS:\t2200 kB\n" > "$PROOT/953/status"
 
     case "$MODE" in
         cpu)
@@ -142,19 +143,22 @@ run_thresh_case() {
         rss)
             printf "VmRSS:\t20000 kB\n" > "$PROOT/$HAP/status"
             ;;
+        rtsp_rss)
+            printf "VmRSS:\t14000 kB\n" > "$PROOT/953/status"
+            ;;
         memfree)
             printf "MemTotal: 135292 kB\nMemFree: 50000 kB\n" > "$PROOT/meminfo"
             ;;
         dvr_drop)
-            # Remove 0501A8C0 established session; keep unrelated loopback session to ensure strict match!
+            # Remove the simulated DVR connection and keep the unrelated loopback session.
             printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0100007F:022A 0100007F:9999 01 00000000:00000000\n" > "$PROOT/net/tcp"
             ;;
         dvr_txq)
             # 0x00027100 = 160000 bytes > 150000 limit across 2 consecutive ticks
-            printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0F00000A:022A 0500000A:C123 01 00027100:00000000\n" > "$PROOT/net/tcp"
+            printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0D0200C0:022A 0B0200C0:C123 01 00027100:00000000\n" > "$PROOT/net/tcp"
             ;;
         rtsp_gone)
-            rmdir "$PROOT/953"
+            rm -rf "$PROOT/953"
             ;;
     esac
 
@@ -168,6 +172,7 @@ run_thresh_case() {
 
 run_thresh_case cpu "abort-cpu-" cpu
 run_thresh_case rss "abort-hap-rss-20000kB" rss
+run_thresh_case rtsp_rss "abort-rtsp-rss-14000kB" rtsp_rss
 run_thresh_case memfree "abort-memfree-50000kB" memfree
 run_thresh_case dvr_drop "abort-dvr-rtsp-disconnected" dvr_drop
 run_thresh_case dvr_txq "abort-dvr-wifi-txq-160000" dvr_txq
@@ -186,11 +191,11 @@ chmod 600 "$TDIR/local.conf"
 echo "1000.00 800.00" > "$PROOT/uptime"
 echo "cpu  1000 0 1000 8000 0 0 0 0 0 0" > "$PROOT/stat"
 printf "MemTotal: 135292 kB\nMemFree: 106800 kB\n" > "$PROOT/meminfo"
-printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0F00000A:022A 0500000A:AD80 01 000000B0:00000000\n" > "$PROOT/net/tcp"
+printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0D0200C0:022A 0B0200C0:AD80 01 000000B0:00000000\n" > "$PROOT/net/tcp"
 
 # Verify stop_verified_hap does NOT kill a PID whose exe points to /mnt/dropcam/nest_rtsp
 TRIAL_DIR="$TDIR" TRIAL_PROC="$PROOT" TRIAL_MAX_SECONDS=20 TRIAL_SAMPLE_INTERVAL=1 \
-    /n/trial-supervisor.sh 10.0.0.15 953 1045 0500000A >"$LOG" 2>&1 &
+    /n/trial-supervisor.sh 192.0.2.13 953 1045 0B0200C0 >"$LOG" 2>&1 &
 SUP=$!
 HAP=""
 for _ in 1 2 3 4 5; do
@@ -223,12 +228,13 @@ echo "host=127.0.0.1" > "$TDIR/local.conf"
 chmod 600 "$TDIR/local.conf"
 echo "1000.00 800.00" > "$PROOT/uptime"
 printf "cpu  1000 0 1000 8000 0 100 200 0 0 0\nintr 10000 0 0\n" > "$PROOT/stat"
+printf "VmRSS:\t2150 kB\n" > "$PROOT/953/status"
 echo "953 (nest rtsp) S 1 1 1 0 -1 0 0 0 0 0 100 50 0 0 20 0 1" > "$PROOT/953/stat"
 printf "MemTotal: 135292 kB\nMemFree: 106800 kB\n" > "$PROOT/meminfo"
-printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0F00000A:022A 0500000A:AD80 01 000000B0:00000000\n" > "$PROOT/net/tcp"
+printf "  sl  local_address rem_address st tx_queue:rx_queue\n   6: 0D0200C0:022A 0B0200C0:AD80 01 000000B0:00000000\n" > "$PROOT/net/tcp"
 
 TRIAL_DIR="$TDIR" TRIAL_PROC="$PROOT" TRIAL_MAX_SECONDS=20 TRIAL_SAMPLE_INTERVAL=1 \
-    /n/trial-supervisor.sh 10.0.0.15 953 1045 0500000A >"$LOG" 2>&1 &
+    /n/trial-supervisor.sh 192.0.2.13 953 1045 0B0200C0 >"$LOG" 2>&1 &
 SUP=$!
 HAP=""
 for _ in 1 2 3 4 5; do
@@ -255,9 +261,57 @@ echo "$SUP (trial-sup) S 1 1 1 0 -1 0 0 0 0 0 2 3 2 3 20 0 1" > "$PROOT/$SUP/sta
 sleep 2
 kill -TERM "$SUP" 2>/dev/null || true
 wait "$SUP" || true
-grep -q "dt=5s cpu=75% (usr=30% sys=25% irq=5% sirq=15%) proc(hap=20% rtsp=30% sup=2%) irqs=500/s" "$LOG" || { cat "$LOG"; exit 1; }
+grep -q "dt=5s cpu=75% (usr=30% sys=25% irq=5% sirq=15%) proc(hap=20% rtsp=30% sup=2%) irqs=500/s hap_rss=1704kB rtsp_rss=2150kB" "$LOG" || { cat "$LOG"; exit 1; }
 [ ! -e "$TDIR" ]
 rm -rf "$PROOT" "$LOG"
 echo "[PASS] 10. Per-process CPU attribution (usr/sys/irq/sirq, hap/rtsp/sup, irqs/s, dt)"
-echo "ALL 10 SUPERVISOR FUNCTIONAL TESTS PASSED"
+
+# ---- Test 11: Optional RAM-only TRIAL_STATE_DIR reuse & flash-path rejection ----
+prep_real_trial /tmp/t11
+rm -rf /tmp/t11/state
+mkdir -p /tmp/t11-shared-state
+echo "paired-token" > /tmp/t11-shared-state/state
+sleep 60 & P_RTSP=$!
+sleep 60 & P_ONVIF=$!
+
+# Must reject non-/tmp/ state dir (flash safety)
+set +e
+TRIAL_DIR=/tmp/t11 TRIAL_STATE_DIR=/mnt/dropcam/state TRIAL_MAX_SECONDS=2 TRIAL_SAMPLE_INTERVAL=1 \
+    /n/trial-supervisor.sh 127.0.0.1 "$P_RTSP" "$P_ONVIF" "" > /tmp/t11-bad.log 2>&1
+RC_BAD=$?
+set -e
+[ "$RC_BAD" -ne 0 ]
+grep -q "unsafe-state-dir" /tmp/t11-bad.log
+
+# Re-stage /tmp/t11 (previous fail-closed exit cleaned it) and run with valid /tmp shared state
+prep_real_trial /tmp/t11
+rm -rf /tmp/t11/state
+TRIAL_DIR=/tmp/t11 TRIAL_STATE_DIR=/tmp/t11-shared-state TRIAL_ENROLL=0 TRIAL_MAX_SECONDS=2 TRIAL_SAMPLE_INTERVAL=1 \
+    /n/trial-supervisor.sh 127.0.0.1 "$P_RTSP" "$P_ONVIF" "" > /tmp/t11-ok.log 2>&1
+grep -q "enroll=0" /tmp/t11-ok.log
+grep -q "cleanup reason=timeout-2s" /tmp/t11-ok.log
+[ ! -e /tmp/t11 ]
+[ -f /tmp/t11-shared-state/state ]
+kill "$P_RTSP" "$P_ONVIF" 2>/dev/null || true
+rm -rf /tmp/t11-shared-state /tmp/t11-bad.log /tmp/t11-ok.log
+echo "[PASS] 11. Reusable RAM-only TRIAL_STATE_DIR (/tmp only, flash rejected, enroll=0)"
+for mode in burst-full burst-half; do
+    prep_real_trial /tmp/t12
+    TRIAL_DIR=/tmp/t12 TRIAL_ENROLL=0 TRIAL_TALK_MODE="$mode" TRIAL_RTSP_1080P=1 TRIAL_MAX_SECONDS=3 TRIAL_SAMPLE_INTERVAL=1 \
+        /n/trial-supervisor.sh 127.0.0.1 "$$" "$$" "" >/tmp/t12.out 2>&1 &
+    sup=$!
+    sleep 1
+    hap=$(awk -F= "/launched HAP_PID=/{print \$2}" /tmp/t12.out)
+    args=$(tr "\000" " " <"/proc/$hap/cmdline")
+    flags="--burst-talk"
+    if [ "$mode" = burst-half ]; then flags="$flags --half-duplex-talk"; fi
+    [ "$args" = "/tmp/t12/nest-hap-cam /tmp/t12/state 127.0.0.1 $flags --rtsp-1080p --rtsp /tmp/t12/local.conf " ]
+    wait "$sup"
+    [ ! -e /tmp/t12 ]
+done
+prep_real_trial /tmp/t12
+if TRIAL_DIR=/tmp/t12 TRIAL_TALK_MODE="bad --enroll" /n/trial-supervisor.sh 127.0.0.1 "$$" "$$" "" >/tmp/t12.out 2>&1; then exit 1; fi
+grep -q "invalid-talk-mode" /tmp/t12.out
+echo "[PASS] 12. Burst modes use fixed arguments, invalid mode rejected"
+echo "ALL 13 SUPERVISOR FUNCTIONAL TESTS PASSED"
 '

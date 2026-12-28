@@ -31,4 +31,8 @@ echo "=== 5. ARM1176 QEMU: test-seed-lifecycle.js (host seed-file, drbg.seed rot
 NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-seed-lifecycle.js
 echo "=== 6. ARM1176 QEMU: test-talkback.js (Speaker 0x113, SRTP AES-128/256 Opus->PCMU, RTSP track3) ==="
 NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-talkback.js
+echo "=== 7. ARM1176 QEMU: test-motion-e2e.js (Native HomeKit MotionSensor, EVENT push, IR/cooldown/restart) ==="
+NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-motion-e2e.js
+echo "=== 8. ARM1176 QEMU: test-dvr-coexistence.js (DVR + HomeKit coexistence & resource guard) ==="
+NEST_MEASURE=1 NEST_RUNNER="qemu-arm -cpu arm1176" NEST_BIN=/work/build/native/arm/nest-hap-cam node /work/native/test-dvr-coexistence.js
 '

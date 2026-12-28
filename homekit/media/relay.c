@@ -88,67 +88,177 @@ relay_result relay_feed(relay_source *s, const uint8_t *p, size_t n) {
     return READY;
 }
 
-static bool send_nal(relay_client *c, relay_output out, void *arg,
-                     uint32_t ts, const uint8_t *p, size_t n, bool marker) {
-    uint8_t buf[PACKET_LIMIT+AUTH_SPACE];
-    bool split=n+12>c->mtu;
-    size_t h=split ? 14 : 12;
-    uint8_t header=*p;
-    if (split) { ++p; --n; }
-    buf[0]=128;
-    write32(buf+4,ts);
-    write32(buf+8,c->ssrc);
-    bool first=true;
-    while (n) {
-        size_t len=n>c->mtu-h ? c->mtu-h : n;
-        bool last=n==len;
-        buf[1]=c->pt | (last && marker ? 128 : 0);
-        buf[2]=(uint8_t)(c->seq>>8);
-        buf[3]=(uint8_t)c->seq++;
-        if (split) {
-            buf[12]=(header&224)|28;
-            buf[13]=(header&31)|(first ? 128 : 0)|(last ? 64 : 0);
-        }
-        copy_bytes(buf+h,p,len);
-        if (!out(arg,buf,h+len)) return false;
-        p+=len;
-        n-=len;
-        first=false;
+static void cursor_skip_nals(const relay_source *s, relay_emit_cursor *cur) {
+    while (cur->stage == 3 && cur->nal_idx < cur->last_nal) {
+        unsigned type = s->bytes[s->offsets[cur->nal_idx]] & 31;
+        if (!cur->recover || (type != 7 && type != 8))
+            break;
+        ++cur->nal_idx;
+        cur->nal_off = 0;
     }
+}
+
+static void cursor_advance_nal(const relay_source *s, relay_emit_cursor *cur) {
+    cur->nal_off = 0;
+    if (cur->stage == 1) {
+        cur->stage = 2;
+    } else if (cur->stage == 2) {
+        cur->stage = 3;
+        cur->nal_idx = 0;
+        cursor_skip_nals(s, cur);
+    } else if (cur->stage == 3) {
+        ++cur->nal_idx;
+        cursor_skip_nals(s, cur);
+    }
+}
+
+bool relay_emit_begin(const relay_source *s, relay_client *c, relay_emit_cursor *cur) {
+    if (!cur) return false;
+    cur->generation = 0;
+    cur->timestamp = 0;
+    cur->nal_off = 0;
+    cur->nal_idx = 0;
+    cur->last_nal = 0;
+    cur->mtu = 0;
+    cur->pt = 0;
+    cur->stage = 0;
+    cur->recover = false;
+    cur->active = false;
+    if (!s || !c || c->mtu < 256 || c->mtu > PACKET_LIMIT || c->pt < 96 || c->pt > 127)
+        return false;
+    bool recover = !c->synced || c->generation != s->generation;
+    c->synced = false;
+    if (recover && (!s->idr || !s->nsps || !s->npps))
+        return false;
+    unsigned last = s->count;
+    while (recover && last) {
+        unsigned t = s->bytes[s->offsets[last - 1]] & 31;
+        if (t != 7 && t != 8) break;
+        --last;
+    }
+    cur->generation = s->generation;
+    cur->timestamp = s->timestamp;
+    cur->mtu = c->mtu;
+    cur->pt = c->pt;
+    cur->recover = recover;
+    cur->last_nal = last;
+    cur->nal_idx = 0;
+    cur->nal_off = 0;
+    cur->stage = recover ? 1 : 3;
+    cur->active = true;
+    if (cur->stage == 3)
+        cursor_skip_nals(s, cur);
     return true;
 }
 
+int relay_emit_step(const relay_source *s, relay_client *c, relay_emit_cursor *cur,
+                    relay_output out, void *arg, unsigned max_packets, unsigned *emitted_out) {
+    if (emitted_out) *emitted_out = 0;
+    if (!s || !c || !cur || !out)
+        return -1;
+    if (!cur->active)
+        return 1;
+    if (cur->generation != s->generation || cur->timestamp != s->timestamp) {
+        cur->active = false;
+        cur->stage = 0;
+        c->synced = false;
+        return -1;
+    }
+
+    unsigned emitted = 0;
+    uint8_t buf[PACKET_LIMIT + AUTH_SPACE];
+    buf[0] = 128;
+    write32(buf + 4, cur->timestamp);
+    write32(buf + 8, c->ssrc);
+
+    for (;;) {
+        if (cur->stage == 3)
+            cursor_skip_nals(s, cur);
+        if (cur->stage == 0 || (cur->stage == 3 && cur->nal_idx >= cur->last_nal)) {
+            cur->stage = 0;
+            cur->active = false;
+            c->generation = s->generation;
+            c->synced = true;
+            if (emitted_out) *emitted_out = emitted;
+            return 1;
+        }
+        if (max_packets > 0 && emitted >= max_packets) {
+            if (emitted_out) *emitted_out = emitted;
+            return 0;
+        }
+
+        const uint8_t *p;
+        size_t n;
+        bool marker;
+        if (cur->stage == 1) {
+            p = s->sps;
+            n = s->nsps;
+            marker = false;
+        } else if (cur->stage == 2) {
+            p = s->pps;
+            n = s->npps;
+            marker = false;
+        } else {
+            p = s->bytes + s->offsets[cur->nal_idx];
+            n = s->offsets[cur->nal_idx + 1] - s->offsets[cur->nal_idx];
+            marker = (cur->nal_idx + 1 == cur->last_nal);
+        }
+
+        bool split = n + 12u > cur->mtu;
+        if (!split) {
+            buf[1] = cur->pt | (marker ? 128 : 0);
+            buf[2] = (uint8_t)(c->seq >> 8);
+            buf[3] = (uint8_t)c->seq++;
+            copy_bytes(buf + 12, p, n);
+            if (!out(arg, buf, 12u + n)) {
+                cur->active = false;
+                cur->stage = 0;
+                c->synced = false;
+                if (emitted_out) *emitted_out = emitted;
+                return -1;
+            }
+            ++emitted;
+            cursor_advance_nal(s, cur);
+        } else {
+            if (cur->nal_off == 0)
+                cur->nal_off = 1;
+            bool first = (cur->nal_off == 1);
+            size_t rem = n - cur->nal_off;
+            size_t max_pay = (size_t)cur->mtu - 14u;
+            size_t len = rem > max_pay ? max_pay : rem;
+            bool last = (len == rem);
+            uint8_t header = p[0];
+            buf[1] = cur->pt | ((last && marker) ? 128 : 0);
+            buf[2] = (uint8_t)(c->seq >> 8);
+            buf[3] = (uint8_t)c->seq++;
+            buf[12] = (header & 224) | 28;
+            buf[13] = (header & 31) | (first ? 128 : 0) | (last ? 64 : 0);
+            copy_bytes(buf + 14, p + cur->nal_off, len);
+            if (!out(arg, buf, 14u + len)) {
+                cur->active = false;
+                cur->stage = 0;
+                c->synced = false;
+                if (emitted_out) *emitted_out = emitted;
+                return -1;
+            }
+            ++emitted;
+            cur->nal_off += (uint32_t)len;
+            if (last)
+                cursor_advance_nal(s, cur);
+        }
+    }
+}
+
 bool relay_emit(const relay_source *s, relay_client *c, relay_output out, void *arg) {
-    if (c->mtu<256 || c->mtu>PACKET_LIMIT || c->pt<96 || c->pt>127)
+    relay_emit_cursor cur;
+    if (!relay_emit_begin(s, c, &cur))
         return false;
-    bool recover=!c->synced || c->generation!=s->generation;
-    c->synced=false;
-    if (recover) {
-        if (!s->idr || !s->nsps || !s->npps) return false;
-        if (!send_nal(c,out,arg,s->timestamp,s->sps,s->nsps,false) ||
-            !send_nal(c,out,arg,s->timestamp,s->pps,s->npps,false)) return false;
-    }
-    unsigned last=s->count;
-    while (recover && last) {
-        unsigned t=s->bytes[s->offsets[last-1]]&31;
-        if (t!=7 && t!=8) break;
-        --last;
-    }
-    for (unsigned i=0;i<last;++i) {
-        const uint8_t *p=s->bytes+s->offsets[i];
-        unsigned type=*p&31;
-        if (recover && (type==7 || type==8)) continue;
-        if (!send_nal(c,out,arg,s->timestamp,p,s->offsets[i+1]-s->offsets[i],
-                      i+1==last)) return false;
-    }
-    c->generation=s->generation;
-    c->synced=true;
-    return true;
+    return relay_emit_step(s, c, &cur, out, arg, 0, NULL) == 1;
 }
 
 /* The producer publishes on transitions. Epoch is not a freshness signal. */
 bool motion_parse(const char *p, size_t n, bool *active) {
-    if (n<4 || n>13 || p[1]!=' ' || p[n-1]!='\n' ||
+    if (n<4 || n>19 || p[1]!=' ' || p[n-1]!='\n' ||
         (p[0]!='0' && p[0]!='1')) return false;
     for (size_t i=2;i<n-1;++i) if (p[i]<'0' || p[i]>'9') return false;
     *active=p[0]=='1';

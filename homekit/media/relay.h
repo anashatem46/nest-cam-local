@@ -25,13 +25,28 @@ typedef struct {
     bool synced;
 } relay_client;
 
+typedef struct {
+    uint32_t generation, timestamp, nal_off;
+    unsigned nal_idx, last_nal;
+    uint16_t mtu;
+    uint8_t pt, stage; /* 0=done, 1=sps, 2=pps, 3=nals */
+    bool recover, active;
+} relay_emit_cursor;
+
 /* Synchronously protect and enqueue without blocking. Return false on failure.
  * Buffer valid only during callback, with AUTH_SPACE bytes of tailroom. */
 typedef bool (*relay_output)(void *, uint8_t *, size_t);
 typedef enum { LOST=-1, MORE, READY } relay_result;
 /* Zero initialize source on each new RTSP connection. On READY call
- * relay_emit once per client before the next relay_feed. */
+ * relay_emit (or relay_emit_begin + relay_emit_step until !=0) once per client
+ * before the next relay_feed. */
 relay_result relay_feed(relay_source *, const uint8_t *, size_t);
 bool relay_emit(const relay_source *, relay_client *, relay_output, void *);
+bool relay_emit_begin(const relay_source *, relay_client *, relay_emit_cursor *);
+/* Emit up to max_packets RTP packets (0 = unlimited) from an active cursor.
+ * Returns 1 when AU is complete (c->synced=true), 0 when more packets remain,
+ * or -1 on output/state failure (c->synced=false, cursor cleared). */
+int relay_emit_step(const relay_source *, relay_client *, relay_emit_cursor *,
+                    relay_output, void *, unsigned max_packets, unsigned *emitted_out);
 bool motion_parse(const char *, size_t, bool *);
 #endif

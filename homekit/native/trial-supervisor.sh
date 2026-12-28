@@ -12,14 +12,15 @@ set -eu
 TRIAL_DIR="${TRIAL_DIR:-/tmp/nest-hap-trial}"
 PROC_ROOT="${TRIAL_PROC:-/proc}"
 BIN="$TRIAL_DIR/nest-hap-cam"
-STATE="$TRIAL_DIR/state"
+STATE="${TRIAL_STATE_DIR:-$TRIAL_DIR/state}"
+TRIAL_ENROLL="${TRIAL_ENROLL:-1}"
 CONF="$TRIAL_DIR/local.conf"
 CAM_IP="${1:?usage: trial-supervisor.sh CAM_WIFI_IPV4 BASE_RTSP_PID BASE_ONVIF_PID [DVR_HEX_IP]}"
 BASE_RTSP_PID="${2:?missing BASE_RTSP_PID}"
 BASE_ONVIF_PID="${3:?missing BASE_ONVIF_PID}"
-# Optional little-endian /proc/net/tcp hex IP of DVR (e.g. 0501A8C0 for 192.168.1.x)
+# Optional DVR IPv4 address in little-endian /proc/net/tcp hexadecimal format.
 DVR_HEX_IP="${4:-}"
-# Compute little-endian hex IP of CAM_IP for exact local endpoint matching (e.g. 0F01A8C0:022A)
+# Convert the camera address for exact local endpoint matching.
 LOCAL_HEX_IP="$(echo "$CAM_IP" | awk -F. 'NF==4 { printf "%02X%02X%02X%02X", $4, $3, $2, $1 }')"
 
 MAX_SECONDS="${TRIAL_MAX_SECONDS:-300}"
@@ -27,9 +28,11 @@ SAMPLE_INTERVAL="${TRIAL_SAMPLE_INTERVAL:-5}"
 MAX_CPU_PCT="${TRIAL_MAX_CPU_PCT:-85}"
 MAX_CPU_STREAK=2
 MAX_HAP_RSS_KB="${TRIAL_MAX_HAP_RSS_KB:-16384}"
+MAX_RTSP_RSS_KB="${TRIAL_MAX_RTSP_RSS_KB:-12288}"
 MIN_MEMFREE_KB="${TRIAL_MIN_MEMFREE_KB:-65536}"
 MAX_DVR_TXQ_BYTES="${TRIAL_MAX_DVR_TXQ_BYTES:-150000}"
 MAX_DVR_TXQ_STREAK=2
+CLEAN_STATE_DIR="${TRIAL_CLEAN_STATE_DIR:-0}"
 
 SUP_PID="$$"
 HAP_PID=""
@@ -74,6 +77,16 @@ cleanup() {
     # Leave zero temporary trial artifacts in /tmp even if SSH disconnected mid-trial.
     cd /
     rm -rf "$TRIAL_DIR"
+    if [ "$CLEAN_STATE_DIR" = "1" ] && [ -n "${TRIAL_STATE_DIR:-}" ]; then
+        case "$TRIAL_STATE_DIR" in
+            /tmp/*)
+                case "$TRIAL_STATE_DIR" in
+                    *..*) ;;
+                    *) rm -rf "$TRIAL_STATE_DIR" ;;
+                esac
+                ;;
+        esac
+    fi
 }
 
 # Single-invocation BusyBox awk sampler: minimizes supervisor fork overhead (1 awk per tick
@@ -152,6 +165,15 @@ sample_proc() {
             }
         }
 
+        rtsp_rss = 0
+        if (rp != "") {
+            p = proot "/" rp "/status"
+            while ((getline line < p) > 0) {
+                if (line ~ /^VmRSS:/) { split(line, f, " "); rtsp_rss = f[2] + 0; break }
+            }
+            close(p)
+        }
+
         mem_free = 0
         p = proot "/meminfo"
         while ((getline line < p) > 0) {
@@ -178,9 +200,9 @@ sample_proc() {
             close(p)
         }
 
-        printf "%d %d %d %d %d %d %d %d %d %d %d %d %s %d %d %d\n", \
+        printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %s %d %d %d\n", \
             mono, tot, usr, sys, idle, irq, sirq, intr, \
-            hap_j, rtsp_j, sup_j, hap_rss, hap_st, mem_free, dvr_c, dvr_txq
+            hap_j, rtsp_j, sup_j, hap_rss, rtsp_rss, hap_st, mem_free, dvr_c, dvr_txq
     }'
 }
 
@@ -189,20 +211,45 @@ trap 'STOP_REASON="signal-int"; exit 0' INT
 trap 'STOP_REASON="signal-term"; exit 0' TERM
 trap '' HUP
 
+# Enforce RAM-only /tmp path for optional reusable TRIAL_STATE_DIR (never allow flash writes)
+if [ -n "${TRIAL_STATE_DIR:-}" ]; then
+    case "$TRIAL_STATE_DIR" in
+        /tmp/*)
+            case "$TRIAL_STATE_DIR" in
+                *..*) STOP_REASON="unsafe-state-dir"; exit 1 ;;
+            esac
+            ;;
+        *) STOP_REASON="unsafe-state-dir"; exit 1 ;;
+    esac
+fi
+
 # Pre-flight verification of existing services before starting trial process
 [ -x "$BIN" ] && [ -d "$STATE" ] && [ -f "$CONF" ] || { STOP_REASON="missing-trial-files"; exit 1; }
 [ -d "$PROC_ROOT/$BASE_RTSP_PID" ] || { STOP_REASON="rtsp-pid-missing"; exit 1; }
 [ -d "$PROC_ROOT/$BASE_ONVIF_PID" ] || { STOP_REASON="onvif-pid-missing"; exit 1; }
 
 START_MONO="$(now_mono)"
-echo "[supervisor] starting nest-hap-cam ip=$CAM_IP max=${MAX_SECONDS}s mono=$START_MONO"
+echo "[supervisor] starting nest-hap-cam ip=$CAM_IP max=${MAX_SECONDS}s enroll=$TRIAL_ENROLL mono=$START_MONO"
 
-"$BIN" "$STATE" "$CAM_IP" --enroll --rtsp "$CONF" &
+set -- "$STATE" "$CAM_IP"
+if [ "$TRIAL_ENROLL" = "1" ]; then set -- "$@" --enroll; fi
+case "${TRIAL_TALK_MODE:-default}" in
+    default) ;;
+    burst-full) set -- "$@" --burst-talk ;;
+    burst-half) set -- "$@" --burst-talk --half-duplex-talk ;;
+    *) STOP_REASON="invalid-talk-mode"; exit 1 ;;
+esac
+case "${TRIAL_RTSP_1080P:-0}" in
+    0) ;;
+    1) set -- "$@" --rtsp-1080p ;;
+    *) STOP_REASON="invalid-1080p-mode"; exit 1 ;;
+esac
+"$BIN" "$@" --rtsp "$CONF" &
 HAP_PID="$!"
 echo "[supervisor] launched HAP_PID=$HAP_PID"
 
 read prev_mono prev_tot prev_usr prev_sys prev_idle prev_irq prev_sirq prev_intr \
-     prev_hap_j prev_rtsp_j prev_sup_j _ _ _ _ _ <<EOF
+     prev_hap_j prev_rtsp_j prev_sup_j _ _ _ _ _ _ <<EOF
 $(sample_proc)
 EOF
 
@@ -212,7 +259,7 @@ high_txq_streak=0
 while true; do
     sleep "$SAMPLE_INTERVAL"
     read cur_mono cur_tot cur_usr cur_sys cur_idle cur_irq cur_sirq cur_intr \
-         cur_hap_j cur_rtsp_j cur_sup_j hap_rss hap_st mem_free dvr_conns dvr_txq <<EOF
+         cur_hap_j cur_rtsp_j cur_sup_j hap_rss rtsp_rss hap_st mem_free dvr_conns dvr_txq <<EOF
 $(sample_proc)
 EOF
     elapsed=$((cur_mono - START_MONO))
@@ -296,7 +343,7 @@ EOF
     if [ "$cpu_pct" -ge "$MAX_CPU_PCT" ]; then
         high_cpu_streak=$((high_cpu_streak + 1))
         if [ "$high_cpu_streak" -ge "$MAX_CPU_STREAK" ]; then
-            echo "[supervisor] t=${elapsed}s dt=${dt_s}s cpu=${cpu_pct}% (usr=${usr_pct}% sys=${sys_pct}% irq=${irq_pct}% sirq=${sirq_pct}%) proc(hap=${hap_pct}% rtsp=${rtsp_pct}% sup=${sup_pct}%) irqs=${irq_rate}/s hap_rss=${hap_rss}kB memfree=${mem_free}kB dvr_c=${dvr_conns} dvr_txq=${dvr_txq}B"
+            echo "[supervisor] t=${elapsed}s dt=${dt_s}s cpu=${cpu_pct}% (usr=${usr_pct}% sys=${sys_pct}% irq=${irq_pct}% sirq=${sirq_pct}%) proc(hap=${hap_pct}% rtsp=${rtsp_pct}% sup=${sup_pct}%) irqs=${irq_rate}/s hap_rss=${hap_rss}kB rtsp_rss=${rtsp_rss}kB memfree=${mem_free}kB dvr_c=${dvr_conns} dvr_txq=${dvr_txq}B"
             STOP_REASON="abort-cpu-${cpu_pct}pct"
             break
         fi
@@ -304,9 +351,13 @@ EOF
         high_cpu_streak=0
     fi
 
-    # 6. Memory thresholds (HAP VmRSS > 16 MiB or system MemFree < 64 MiB)
+    # 6. Memory thresholds (HAP VmRSS > 16 MiB, RTSP VmRSS > 12 MiB, or system MemFree < 64 MiB)
     if [ "$hap_rss" -gt "$MAX_HAP_RSS_KB" ]; then
         STOP_REASON="abort-hap-rss-${hap_rss}kB"
+        break
+    fi
+    if [ "$rtsp_rss" -gt "$MAX_RTSP_RSS_KB" ]; then
+        STOP_REASON="abort-rtsp-rss-${rtsp_rss}kB"
         break
     fi
     if [ "$mem_free" -lt "$MIN_MEMFREE_KB" ]; then
@@ -314,5 +365,5 @@ EOF
         break
     fi
 
-    echo "[supervisor] t=${elapsed}s dt=${dt_s}s cpu=${cpu_pct}% (usr=${usr_pct}% sys=${sys_pct}% irq=${irq_pct}% sirq=${sirq_pct}%) proc(hap=${hap_pct}% rtsp=${rtsp_pct}% sup=${sup_pct}%) irqs=${irq_rate}/s hap_rss=${hap_rss}kB memfree=${mem_free}kB dvr_c=${dvr_conns} dvr_txq=${dvr_txq}B"
+    echo "[supervisor] t=${elapsed}s dt=${dt_s}s cpu=${cpu_pct}% (usr=${usr_pct}% sys=${sys_pct}% irq=${irq_pct}% sirq=${sirq_pct}%) proc(hap=${hap_pct}% rtsp=${rtsp_pct}% sup=${sup_pct}%) irqs=${irq_rate}/s hap_rss=${hap_rss}kB rtsp_rss=${rtsp_rss}kB memfree=${mem_free}kB dvr_c=${dvr_conns} dvr_txq=${dvr_txq}B"
 done

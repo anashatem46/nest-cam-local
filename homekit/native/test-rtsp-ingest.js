@@ -240,7 +240,72 @@ function createMockRtspServer(user, pass) {
                     sock.write(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=${ch}\r\nSession: ${session}\r\n\r\n`);
                 } else if (method === 'PLAY') {
                     stats.plays++;
-                    sock.write(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nSession: ${session}\r\nRange: npt=0.000-\r\n\r\n`);
+                    const playResp = Buffer.from(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nSession: ${session}\r\nRange: npt=0.000-\r\n\r\n`);
+                    if (stats.burstOnce) {
+                        stats.burstOnce = false;
+                        // Write PLAY 200 OK + SPS + PPS + a synthetic 32 KB single-NAL IDR
+                        // (~30 FU-A incoming packets, 26 outgoing SRTP packets) + 1 P-frame
+                        // in ONE single TCP write with ZERO follow-up writes, proving incremental
+                        // relay_emit_step() + drain_timer emit every fragment in exact H.264 order.
+                        const chunks = [playResp];
+                        let sentBurstPkts = 0;
+                        const sps = fixtureNals.find((n) => (n.data[0] & 31) === 7).data;
+                        const pps = fixtureNals.find((n) => (n.data[0] & 31) === 8).data;
+                        const bigIdr = Buffer.alloc(32001);
+                        bigIdr[0] = 0x65; // IDR NAL header
+                        for (let bi = 1; bi < bigIdr.length; bi++) bigIdr[bi] = (bi * 13 + 7) & 0xff;
+                        stats.bigIdrPayload = bigIdr;
+                        const pSlice = Buffer.from([0x41, 0x9a, 0x22, 0x33, 0x44, 0x55]);
+                        const burstNals = [
+                            { data: sps, isLast: false },
+                            { data: pps, isLast: false },
+                            { data: bigIdr, isLast: true },
+                            { data: pSlice, isLast: true },
+                        ];
+                        for (const nal of burstNals) {
+                            const maxPayload = 1100;
+                            if (nal.data.length <= maxPayload) {
+                                const pkt = Buffer.alloc(12 + nal.data.length);
+                                pkt[0] = 0x80;
+                                pkt[1] = 96 | (nal.isLast ? 0x80 : 0);
+                                pkt.writeUInt16BE(vSeq++ & 0xffff, 2);
+                                pkt.writeUInt32BE(vTs >>> 0, 4);
+                                pkt.writeUInt32BE(0x13572468, 8);
+                                nal.data.copy(pkt, 12);
+                                const hdr = Buffer.alloc(4);
+                                hdr[0] = 0x24; hdr[1] = 0; hdr.writeUInt16BE(pkt.length, 2);
+                                chunks.push(hdr, pkt);
+                                sentBurstPkts++;
+                            } else {
+                                const nri = nal.data[0] & 0xe0, nt = nal.data[0] & 0x1f;
+                                let off = 1;
+                                while (off < nal.data.length) {
+                                    const end = Math.min(off + maxPayload - 2, nal.data.length);
+                                    const startBit = off === 1 ? 0x80 : 0;
+                                    const endBit = end === nal.data.length ? 0x40 : 0;
+                                    const pkt = Buffer.alloc(14 + (end - off));
+                                    pkt[0] = 0x80;
+                                    pkt[1] = 96 | (endBit && nal.isLast ? 0x80 : 0);
+                                    pkt.writeUInt16BE(vSeq++ & 0xffff, 2);
+                                    pkt.writeUInt32BE(vTs >>> 0, 4);
+                                    pkt.writeUInt32BE(0x13572468, 8);
+                                    pkt[12] = nri | 28;
+                                    pkt[13] = startBit | endBit | nt;
+                                    nal.data.copy(pkt, 14, off, end);
+                                    const hdr = Buffer.alloc(4);
+                                    hdr[0] = 0x24; hdr[1] = 0; hdr.writeUInt16BE(pkt.length, 2);
+                                    chunks.push(hdr, pkt);
+                                    sentBurstPkts++;
+                                    off = end;
+                                }
+                            }
+                            if (nal.isLast) vTs = (vTs + 3000) >>> 0;
+                        }
+                        stats.burstExpected = sentBurstPkts;
+                        sock.write(Buffer.concat(chunks));
+                        continue;
+                    }
+                    sock.write(playResp);
                     vTimer = setInterval(() => {
                         while (true) {
                             const nal = fixtureNals[nalIdx];
@@ -327,7 +392,7 @@ function srtpUnprotect(keys, pkt) {
     for (let i = 0; i < 4; i++) iv[4 + i] ^= sb[i];
     iv[12] ^= (seq >> 8) & 0xff; iv[13] ^= seq & 0xff;
     const dec = crypto.createDecipheriv('aes-128-ctr', keys.rtpEnc, iv);
-    return { pt: pkt[1] & 0x7f, seq, ts: pkt.readUInt32BE(4), ssrc, payload: Buffer.concat([dec.update(authPart.subarray(12)), dec.final()]) };
+    return { pt: pkt[1] & 0x7f, marker: (pkt[1] & 0x80) !== 0, seq, ts: pkt.readUInt32BE(4), ssrc, payload: Buffer.concat([dec.update(authPart.subarray(12)), dec.final()]) };
 }
 
 async function discover() {
@@ -464,11 +529,89 @@ async function test() {
         console.log(`RTSP round ${round} passed (V:${vPkts} H.264 NALs [${[...nalTypes].sort()}], A:${aPkts} live PCMU->Opus)`);
     }
 
-    assert.equal(mock.stats.connections, 2, 'Expected exactly 2 on-demand RTSP connections');
-    assert.equal(mock.stats.backchannelRejected, 2, 'Expected 551 backchannel fallback on both sessions');
-    assert(mock.stats.challenges >= 2 && mock.stats.authPassed >= 8, 'Expected RFC 2617 Digest challenges & auth');
+    // Round 3: single-write 24-packet (~26 KB) IDR burst with ZERO follow-up writes
+    {
+        mock.stats.burstOnce = true;
+        const vSock = dgram.createSocket('udp4');
+        const aSock = dgram.createSocket('udp4');
+        await new Promise((r) => vSock.bind(0, ip, r));
+        await new Promise((r) => aSock.bind(0, ip, r));
+        const sid = crypto.randomBytes(16);
+        const vKey = crypto.randomBytes(16), vSalt = crypto.randomBytes(14);
+        const aKey = crypto.randomBytes(16), aSalt = crypto.randomBytes(14);
+        const setupReq = tlvEncode([
+            [0x01, sid],
+            [0x03, tlvEncode([[0x01, u8(0)], [0x02, Buffer.from(ip)], [0x03, u16le(vSock.address().port)], [0x04, u16le(aSock.address().port)]])],
+            [0x04, tlvEncode([[0x01, u8(0)], [0x02, vKey], [0x03, vSalt]])],
+            [0x05, tlvEncode([[0x01, u8(0)], [0x02, aKey], [0x03, aSalt]])],
+        ]).toString('base64');
+        await client.setCharacteristics({ [`1.${setupIid}`]: setupReq });
+        const setupResp = tlvMap(Buffer.from((await client.getCharacteristics([`1.${setupIid}`])).characteristics[0].value, 'base64'));
+        const vSrtp = tlvMap(setupResp.get(0x04));
+        const vKeys = makeSrtpKeys(vSrtp.get(0x02), vSrtp.get(0x03));
+        const vSsrc = setupResp.get(0x06).readUInt32LE(0);
+        let burstV = 0;
+        let expectedSeq = null;
+        let idrTs = null;
+        let sawSps = false, sawPps = false, sawP = false, idrMarkers = 0, fuCount = 0;
+        const idrParts = [];
+        vSock.on('message', (m) => {
+            if (m[1] >= 192 && m[1] <= 223) return;
+            const r = srtpUnprotect(vKeys, m);
+            assert.equal(r.pt, 99);
+            assert.equal(r.ssrc, vSsrc);
+            if (expectedSeq !== null) assert.equal(r.seq, expectedSeq & 0xffff, 'Non-contiguous RTP seq in incremental IDR');
+            expectedSeq = (r.seq + 1) & 0xffff;
+            burstV++;
+            const nt = r.payload[0] & 0x1f;
+            if (nt === 7) { sawSps = true; idrTs = r.ts; assert.equal(r.marker, false); }
+            else if (nt === 8) { sawPps = true; assert.equal(r.ts, idrTs); assert.equal(r.marker, false); }
+            else if (nt === 28) {
+                assert.equal(r.ts, idrTs);
+                const fuHdr = r.payload[1];
+                assert.equal(fuHdr & 0x1f, 5);
+                const isStart = (fuHdr & 0x80) !== 0;
+                const isEnd = (fuHdr & 0x40) !== 0;
+                assert.equal(isStart, fuCount === 0, 'FU-A S bit mismatch');
+                assert.equal(r.marker, isEnd, 'FU-A E/Marker bit mismatch');
+                if (isStart) idrParts.push(Buffer.from([(r.payload[0] & 0xe0) | 5]));
+                idrParts.push(r.payload.subarray(2));
+                if (isEnd) idrMarkers++;
+                fuCount++;
+            } else if (nt === 1) {
+                sawP = true;
+                assert.equal(r.ts, (idrTs + 3000) >>> 0);
+                assert.equal(r.marker, true);
+            }
+        });
+        const startSel = tlvEncode([
+            [0x01, tlvEncode([[0x01, sid], [0x02, u8(1)]])],
+            [0x02, tlvEncode([[0x04, tlvEncode([[0x01, u8(99)], [0x02, u32le(0x1122)], [0x03, u16le(300)], [0x04, f32le(0.5)], [0x05, u16le(1378)]])]])],
+            [0x03, tlvEncode([[0x01, u16le(3)], [0x02, tlvEncode([[0x01, u8(1)], [0x02, u8(0)], [0x03, u8(1)], [0x04, u8(20)]])], [0x03, tlvEncode([[0x01, u8(110)], [0x02, u32le(0x3344)], [0x03, u16le(24)], [0x04, f32le(0.5)]])]])],
+        ]).toString('base64');
+        await client.setCharacteristics({ [`1.${selIid}`]: startSel });
+        await delay(500);
+        // Verify complete SPS + PPS + 24 FU-A fragments + trailing P-frame reassembled bit-for-bit!
+        assert(sawSps && sawPps && sawP, `Round 3 incremental IDR missing NALs (sps=${sawSps} pps=${sawPps} p=${sawP})`);
+        assert.equal(idrMarkers, 1, `Round 3 expected exactly 1 IDR marker, got ${idrMarkers}`);
+        assert.equal(fuCount, 24, `Round 3 expected 24 FU-A fragments for 32 KB IDR @ MTU 1378, got ${fuCount}`);
+        const reassembled = Buffer.concat(idrParts);
+        assert(reassembled.equals(mock.stats.bigIdrPayload), 'Reassembled 32 KB IDR payload mismatch!');
+        assert.equal(burstV, 27, `Round 3 expected 27 outgoing SRTP packets (SPS+PPS+24*FU-A+P), got ${burstV}`);
+        const endSel = tlvEncode([[0x01, tlvEncode([[0x01, sid], [0x02, u8(0)]])]]).toString('base64');
+        await client.setCharacteristics({ [`1.${selIid}`]: endSel });
+        await delay(300);
+        vSock.close();
+        aSock.close();
+        assert.equal(mock.stats.activeSockets, 0, 'Round 3: RTSP socket did not close on END_SESSION');
+        console.log(`RTSP round 3 incremental 32 KB IDR burst passed (V:${burstV} bit-exact SRTP pkts from ${mock.stats.burstExpected} single-write pkts)`);
+    }
+
+    assert.equal(mock.stats.connections, 3, 'Expected exactly 3 on-demand RTSP connections');
+    assert.equal(mock.stats.backchannelRejected, 3, 'Expected 551 backchannel fallback on all 3 sessions');
+    assert(mock.stats.challenges >= 3 && mock.stats.authPassed >= 12, 'Expected RFC 2617 Digest challenges & auth');
     assert(!mock.stats.setupTracks.includes('track3'), 'Must not SETUP track3 after 551 fallback');
-    assert.equal(mock.stats.teardowns, 2, 'Expected TEARDOWN on both stream stops');
+    assert.equal(mock.stats.teardowns, 3, 'Expected TEARDOWN on all 3 stream stops');
 
     await client.close();
     proc.kill('SIGTERM');
@@ -485,7 +628,7 @@ process.on('exit', () => {
 });
 test().catch((err) => {
     console.error(err.stack || err.message);
-    process.exitCode = 1;
     if (proc && proc.exitCode === null) proc.kill('SIGTERM');
     if (rtspServer) rtspServer.close();
+    process.exit(1);
 }).finally(() => clearTimeout(timeout));

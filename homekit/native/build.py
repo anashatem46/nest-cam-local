@@ -61,9 +61,6 @@ def adapt(path, changes, dest_name=None):
 
 
 def find_ffmpeg():
-    cand = Path.home() / 'nest-cam-local-main/workspace/nest-live-tools.NWEZpK/org/bytedeco/ffmpeg/macosx-x86_64/ffmpeg'
-    if cand.exists():
-        return str(cand)
     found = shutil.which('ffmpeg')
     if found:
         return found
@@ -259,7 +256,10 @@ def compile_unit(spec):
     obj = out / obj_name
     deps = [path, src / 'build.py', src / 'native.h']
     if path.name == 'camera.c':
-        deps.append(root / 'cam_fixtures.h')
+        deps.extend([root / 'cam_fixtures.h', src / 'talk_rx.h', src / 'talk_pacer.h',
+                     src / 'motion_filter.h', src / 'resource_guard.h'])
+    if path.name == 'talk_pacer.c':
+        deps.append(src / 'talk_pacer.h')
     if not obj.exists() or obj.stat().st_mtime < max(p.stat().st_mtime for p in deps):
         extra = list(extra_flags)
         if arm and path.name == 'HAPPlatformLog.c':
@@ -328,7 +328,7 @@ if not only_light:
         '#include "App.h"': '#include "App.h"\n#include "native.h"',
         'kHAPNetworkPort_Any': '51930',
         'kHAPIPSessionStorage_DefaultNumElements': '8',
-        'kAttributeCount': '41',
+        'kAttributeCount': '44',
         '    InitializePlatform();': '''    native_open(argc, argv);
     InitializePlatform();
     native_setup(&platform.keyValueStore);''',
@@ -604,6 +604,7 @@ static void post_resource(HAPIPSessionDescriptor* session) {
         (main_cam, 'MainCam.c.o', []),
         (src / 'state.c', 'state_cam.c.o', ['-DNATIVE_HAP_PORT=51930']),
         (src / 'camera.c', 'camera.c.o', []),
+        (src / 'talk_pacer.c', 'talk_pacer.c.o', []),
         (src / 'rtsp_client.c', 'rtsp_client.c.o', []),
         (src / 'snapshot_client.c', 'snapshot_client.c.o', []),
         (media / 'relay.c', 'relay.c.o', []),

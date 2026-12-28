@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef enum {
@@ -43,11 +44,17 @@ static struct {
     rtsp_rtp_cb on_video;
     rtsp_rtp_cb on_audio;
     void *cb_ctx;
+    rtsp_has_pending_cb has_pending_video;
+    rtsp_drain_step_cb drain_video_step;
+    void *drain_ctx;
 
     int fd;
     HAPPlatformFileHandleRef fh;
     HAPPlatformTimerRef retry_timer;
     HAPPlatformTimerRef keepalive_timer;
+    HAPPlatformTimerRef drain_timer;
+    HAPPlatformTimerRef finish_timer;
+    int finish_fd;
     rtsp_state_t state;
     uint32_t cseq;
     bool auth_tried;
@@ -71,7 +78,36 @@ static struct {
 
     uint8_t rx_buf[65536];
     size_t rx_len;
+
+    uint32_t cb_max_ms;
+    uint32_t cb_over8;
+    uint32_t cb_gt15;
+    uint32_t cb_gt40;
+    uint32_t cb_yields;
+    uint32_t cb_turns;
+    uint32_t rx_buf_max;
+
+    uint32_t target_vbr_kbps;
+    uint32_t sent_vbr_kbps;
+    char target_mode[16];
+    char sent_mode[16];
 } rc;
+
+// Fair media scheduling budgets: cap single-turn RTSP ingest work by read size,
+// RTP packet count, and monotonic wall-clock time so 1080p IDR bursts cannot starve
+// inbound talkback UDP reads or the 20 ms speaker pacer timer.
+#define RTSP_RX_READ_CHUNK_BYTES 4096u
+#define RTSP_MAX_PKTS_PER_TURN   6u
+#define RTSP_MAX_RECVS_PER_TURN  4u
+#define RTSP_TURN_BUDGET_US      8000u
+#define RTSP_DRAIN_DELAY_MS      1u
+
+static uint64_t rtsp_mono_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+    return (uint64_t)HAPPlatformClockGetCurrent() * 1000ull;
+}
 
 static void md5_hex(const char *in, char out[33]) {
     uint8_t digest[16];
@@ -98,6 +134,7 @@ static void trim_crlf(char *s) {
 bool rtsp_client_configure(const char *conf_path, rtsp_rtp_cb on_video, rtsp_rtp_cb on_audio, void *ctx) {
     memset(&rc, 0, sizeof rc);
     rc.fd = -1;
+    rc.finish_fd = -1;
     if (!conf_path || !on_video)
         return false;
 
@@ -173,6 +210,32 @@ bool rtsp_client_enabled(void) {
     return rc.configured;
 }
 
+void rtsp_client_set_video_drain(rtsp_has_pending_cb has_pending,
+                                 rtsp_drain_step_cb drain_step,
+                                 void *ctx) {
+    rc.has_pending_video = has_pending;
+    rc.drain_video_step = drain_step;
+    rc.drain_ctx = ctx;
+}
+
+static bool video_pending(void) {
+    return rc.state == RTSP_PLAYING && rc.has_pending_video && rc.drain_video_step &&
+           rc.has_pending_video(rc.drain_ctx);
+}
+
+static bool drain_video_budget(uint64_t deadline_us, unsigned *pkts_done) {
+    if (!video_pending())
+        return true;
+    if (*pkts_done >= RTSP_MAX_PKTS_PER_TURN ||
+        (*pkts_done > 0 && rtsp_mono_us() >= deadline_us)) {
+        return false;
+    }
+    unsigned rem = RTSP_MAX_PKTS_PER_TURN - *pkts_done;
+    unsigned emitted = rc.drain_video_step(rem, deadline_us, rc.drain_ctx);
+    *pkts_done += emitted;
+    return !video_pending();
+}
+
 static void close_socket(void);
 static void schedule_retry(void);
 static void on_socket_event(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEvent ev, void *ctx);
@@ -181,9 +244,12 @@ static void update_socket_interests(void) {
     if (!rc.fh || rc.fd < 0)
         return;
     bool want_write = (rc.state == RTSP_CONNECTING) || (rc.tx_off < rc.tx_len);
+    // Pause TCP read readiness while complete frames are already buffered for drain_timer,
+    // preventing select() from busy-spinning while letting audio UDP & timers run first.
+    bool want_read = (rc.state != RTSP_CONNECTING) && (rc.drain_timer == 0);
     HAPPlatformFileHandleUpdateInterests(
         rc.fh,
-        (HAPPlatformFileHandleEvent){.isReadyForReading = (rc.state != RTSP_CONNECTING),
+        (HAPPlatformFileHandleEvent){.isReadyForReading = want_read,
                                      .isReadyForWriting = want_write},
         on_socket_event, NULL);
 }
@@ -340,12 +406,59 @@ static void send_setup_speaker(void) {
 
 static void send_play(void) {
     char uri[256];
+    char hdrs[160];
     base_url(uri, sizeof uri);
     rc.state = RTSP_PLAY;
-    if (!queue_request("PLAY", uri, "Range: npt=0.000-\r\n")) {
+    if (ntohl(rc.host_ip.s_addr) == 0x7f000001u &&
+        (rc.target_vbr_kbps > 0 || rc.target_mode[0])) {
+        size_t off = (size_t)snprintf(hdrs, sizeof hdrs, "Range: npt=0.000-\r\n");
+        if (rc.target_vbr_kbps > 0 && off < sizeof hdrs)
+            off += (size_t)snprintf(hdrs + off, sizeof hdrs - off,
+                                    "X-HomeKit-Bitrate: %u\r\n", rc.target_vbr_kbps);
+        if (rc.target_mode[0] && off < sizeof hdrs)
+            (void)snprintf(hdrs + off, sizeof hdrs - off,
+                           "X-HomeKit-Mode: %s\r\n", rc.target_mode);
+        rc.sent_vbr_kbps = rc.target_vbr_kbps;
+        snprintf(rc.sent_mode, sizeof rc.sent_mode, "%s", rc.target_mode);
+    } else {
+        snprintf(hdrs, sizeof hdrs, "Range: npt=0.000-\r\n");
+    }
+    if (!queue_request("PLAY", uri, hdrs)) {
         close_socket();
         schedule_retry();
     }
+}
+
+void rtsp_client_set_video_hint(uint32_t kbps, const char *mode) {
+    if (!rc.configured)
+        return;
+    rc.target_vbr_kbps = kbps;
+    if (mode && mode[0])
+        snprintf(rc.target_mode, sizeof rc.target_mode, "%s", mode);
+    else
+        rc.target_mode[0] = '\0';
+    bool changed = (kbps != rc.sent_vbr_kbps) || (strcmp(rc.target_mode, rc.sent_mode) != 0);
+    if (rc.fd >= 0 && rc.state == RTSP_PLAYING && rc.session[0] &&
+        ntohl(rc.host_ip.s_addr) == 0x7f000001u &&
+        (kbps > 0 || rc.target_mode[0]) && changed) {
+        char uri[256];
+        char hdr[128];
+        size_t off = 0;
+        base_url(uri, sizeof uri);
+        hdr[0] = '\0';
+        if (kbps > 0)
+            off += (size_t)snprintf(hdr + off, sizeof hdr - off, "X-HomeKit-Bitrate: %u\r\n", kbps);
+        if (rc.target_mode[0] && off < sizeof hdr)
+            (void)snprintf(hdr + off, sizeof hdr - off, "X-HomeKit-Mode: %s\r\n", rc.target_mode);
+        if (queue_request("SET_PARAMETER", uri, hdr)) {
+            rc.sent_vbr_kbps = kbps;
+            snprintf(rc.sent_mode, sizeof rc.sent_mode, "%s", rc.target_mode);
+        }
+    }
+}
+
+void rtsp_client_set_target_bitrate(uint32_t kbps) {
+    rtsp_client_set_video_hint(kbps, NULL);
 }
 
 static void keepalive_tick(HAPPlatformTimerRef t, void *ctx) {
@@ -651,9 +764,36 @@ static size_t parse_content_length(const char *hdrs, size_t hdr_len) {
     return 0;
 }
 
-static bool process_rx(void) {
+static bool rx_has_complete_frame(void) {
+    if (rc.rx_len == 0)
+        return false;
+    if (rc.rx_buf[0] == '$') {
+        if (rc.rx_len < 4)
+            return false;
+        uint16_t flen = (uint16_t)(((uint16_t)rc.rx_buf[2] << 8) | rc.rx_buf[3]);
+        return rc.rx_len >= (size_t)4 + flen;
+    }
+    for (size_t i = 0; i + 3 < rc.rx_len; ++i) {
+        if (rc.rx_buf[i] == '\r' && rc.rx_buf[i + 1] == '\n' &&
+            rc.rx_buf[i + 2] == '\r' && rc.rx_buf[i + 3] == '\n') {
+            size_t body_len = parse_content_length((const char *)rc.rx_buf, i);
+            return rc.rx_len >= i + 4 + body_len;
+        }
+    }
+    return false;
+}
+
+static bool process_rx(uint64_t t0_us, unsigned *pkts_done, bool *yielded) {
     size_t consumed = 0;
+    uint64_t deadline_us = t0_us + RTSP_TURN_BUDGET_US;
+    unsigned rx_video_ingested = 0;
     while (consumed < rc.rx_len) {
+        if (video_pending()) {
+            if (!drain_video_budget(deadline_us, pkts_done)) {
+                *yielded = true;
+                break;
+            }
+        }
         uint8_t *cur = rc.rx_buf + consumed;
         size_t avail = rc.rx_len - consumed;
 
@@ -664,11 +804,29 @@ static bool process_rx(void) {
             uint16_t flen = (uint16_t)(((uint16_t)cur[2] << 8) | cur[3]);
             if (avail < (size_t)4 + flen)
                 break;
+            if (*pkts_done >= RTSP_MAX_PKTS_PER_TURN ||
+                rx_video_ingested >= 24u ||
+                ((*pkts_done > 0 || rx_video_ingested > 0) && rtsp_mono_us() >= deadline_us)) {
+                *yielded = true;
+                break;
+            }
             if (rc.state == RTSP_PLAYING) {
-                if (ch == 0 && rc.on_video)
+                if (ch == 0 && rc.on_video) {
                     rc.on_video(cur + 4, flen, rc.cb_ctx);
-                else if (ch == 2 && rc.on_audio)
+                    rx_video_ingested++;
+                    if (rc.has_pending_video && rc.drain_video_step) {
+                        if (video_pending() && !drain_video_budget(deadline_us, pkts_done)) {
+                            consumed += (size_t)4 + flen;
+                            *yielded = true;
+                            break;
+                        }
+                    } else {
+                        (*pkts_done)++;
+                    }
+                } else if (ch == 2 && rc.on_audio) {
                     rc.on_audio(cur + 4, flen, rc.cb_ctx);
+                    (*pkts_done)++;
+                }
             }
             consumed += (size_t)4 + flen;
             continue;
@@ -707,6 +865,12 @@ static bool process_rx(void) {
 }
 
 static void close_socket(void) {
+    if (rc.drain_video_step)
+        (void)rc.drain_video_step(0, 0, rc.drain_ctx);
+    if (rc.drain_timer) {
+        HAPPlatformTimerDeregister(rc.drain_timer);
+        rc.drain_timer = 0;
+    }
     if (rc.keepalive_timer) {
         HAPPlatformTimerDeregister(rc.keepalive_timer);
         rc.keepalive_timer = 0;
@@ -730,6 +894,8 @@ static void close_socket(void) {
     rc.speaker_chan = 4;
     rc.auth_tried = false;
     rc.nc = 0;
+    rc.sent_vbr_kbps = 0;
+    rc.sent_mode[0] = '\0';
 }
 
 static void start_connect(void);
@@ -747,6 +913,125 @@ static void schedule_retry(void) {
         return;
     (void)HAPPlatformTimerRegister(&rc.retry_timer, HAPPlatformClockGetCurrent() + 1000,
                                    retry_tick, NULL);
+}
+
+static void rtsp_drain_turn(bool allow_recv);
+
+static void drain_tick(HAPPlatformTimerRef t, void *ctx) {
+    (void)t;
+    (void)ctx;
+    rc.drain_timer = 0;
+    if (rc.fd < 0)
+        return;
+    rtsp_drain_turn(false);
+    if (rc.fd >= 0 && !rc.drain_timer)
+        update_socket_interests();
+}
+
+static void arm_drain_timer(void) {
+    if (rc.fd < 0 || rc.drain_timer)
+        return;
+    if (HAPPlatformTimerRegister(&rc.drain_timer,
+                                 HAPPlatformClockGetCurrent() + RTSP_DRAIN_DELAY_MS,
+                                 drain_tick, NULL) == kHAPError_None) {
+        update_socket_interests();
+    }
+}
+
+static void rtsp_drain_turn(bool allow_recv) {
+    if (rc.fd < 0)
+        return;
+    uint64_t t0_us = rtsp_mono_us();
+    uint64_t deadline_us = t0_us + RTSP_TURN_BUDGET_US;
+    unsigned pkts_done = 0;
+    unsigned recvs = 0;
+    bool yielded = false;
+
+    // 0. Finish any pending outgoing SRTP packets from an in-flight IDR access unit first
+    // before feeding new video packets into relay_source.
+    if (video_pending()) {
+        if (!drain_video_budget(deadline_us, &pkts_done))
+            yielded = true;
+    }
+
+    // 1. Drain any complete frames already queued in rc.rx_buf next.
+    if (!yielded && rc.rx_len > 0) {
+        if (!process_rx(t0_us, &pkts_done, &yielded)) {
+            close_socket();
+            schedule_retry();
+            return;
+        }
+        if (rc.fd < 0)
+            return;
+    }
+
+    // 2. Read bounded 4 KB chunks while within outgoing-SRTP packet & monotonic wall-clock budget.
+    while (allow_recv && !yielded && !video_pending() && rc.fd >= 0) {
+        if (pkts_done >= RTSP_MAX_PKTS_PER_TURN ||
+            (pkts_done > 0 && rtsp_mono_us() >= deadline_us) ||
+            recvs >= RTSP_MAX_RECVS_PER_TURN) {
+            yielded = true;
+            break;
+        }
+        if (rc.rx_len >= sizeof rc.rx_buf) {
+            if (video_pending() || rx_has_complete_frame()) {
+                yielded = true;
+                break;
+            }
+            close_socket();
+            schedule_retry();
+            return;
+        }
+        size_t space = sizeof rc.rx_buf - rc.rx_len;
+        size_t want = (space > RTSP_RX_READ_CHUNK_BYTES) ? RTSP_RX_READ_CHUNK_BYTES : space;
+        ssize_t n = recv(rc.fd, rc.rx_buf + rc.rx_len, want, MSG_DONTWAIT);
+        if (n > 0) {
+            recvs++;
+            rc.rx_len += (size_t)n;
+            if ((uint32_t)rc.rx_len > rc.rx_buf_max)
+                rc.rx_buf_max = (uint32_t)rc.rx_len;
+            if (!process_rx(t0_us, &pkts_done, &yielded)) {
+                close_socket();
+                schedule_retry();
+                return;
+            }
+            if (rc.fd < 0)
+                return;
+        } else if (n == 0) {
+            close_socket();
+            schedule_retry();
+            return;
+        } else {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            close_socket();
+            schedule_retry();
+            return;
+        }
+    }
+
+    if (yielded)
+        rc.cb_yields++;
+
+    // If pending video fragments or complete buffered frames still remain, arm a 1-shot
+    // drain timer so work resumes cleanly after audio UDP & 20 ms pacer timers run.
+    if (rc.fd >= 0 && (video_pending() || rx_has_complete_frame()))
+        arm_drain_timer();
+
+    uint64_t t1_us = rtsp_mono_us();
+    uint64_t dt_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0ull;
+    uint32_t cb_dt = (uint32_t)((dt_us + 500ull) / 1000ull);
+    rc.cb_turns++;
+    if (cb_dt > rc.cb_max_ms)
+        rc.cb_max_ms = cb_dt;
+    if (dt_us > RTSP_TURN_BUDGET_US)
+        rc.cb_over8++;
+    if (cb_dt > 15u)
+        rc.cb_gt15++;
+    if (cb_dt > 40u)
+        rc.cb_gt40++;
 }
 
 static void on_socket_event(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEvent ev, void *ctx) {
@@ -789,36 +1074,7 @@ static void on_socket_event(HAPPlatformFileHandleRef h, HAPPlatformFileHandleEve
     }
 
     if (ev.isReadyForReading && rc.fd >= 0) {
-        for (;;) {
-            if (rc.rx_len >= sizeof rc.rx_buf) {
-                close_socket();
-                schedule_retry();
-                return;
-            }
-            ssize_t n = recv(rc.fd, rc.rx_buf + rc.rx_len, sizeof rc.rx_buf - rc.rx_len, MSG_DONTWAIT);
-            if (n > 0) {
-                rc.rx_len += (size_t)n;
-                if (!process_rx()) {
-                    close_socket();
-                    schedule_retry();
-                    return;
-                }
-                if (rc.fd < 0)
-                    return;
-            } else if (n == 0) {
-                close_socket();
-                schedule_retry();
-                return;
-            } else {
-                if (errno == EINTR)
-                    continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    break;
-                close_socket();
-                schedule_retry();
-                return;
-            }
-        }
+        rtsp_drain_turn(true);
     }
 }
 
@@ -867,9 +1123,25 @@ static void start_connect(void) {
         send_describe();
 }
 
+// Once the authenticated TEARDOWN has been sent, stop the media callbacks
+// immediately. Keep one half-closed fd briefly so a concurrent inbound RTP
+// write cannot reset the peer before it reads the TEARDOWN. Never block.
+static void finish_close(HAPPlatformTimerRef timer, void *ctx) {
+    (void)ctx;
+    if (!rc.finish_timer) return;
+    if (!timer) HAPPlatformTimerDeregister(rc.finish_timer);
+    rc.finish_timer = 0;
+    uint8_t discard[1024];
+    for (unsigned i = 0; i < 64; ++i)
+        if (recv(rc.finish_fd, discard, sizeof discard, MSG_DONTWAIT) <= 0) break;
+    close(rc.finish_fd);
+    rc.finish_fd = -1;
+}
+
 void rtsp_client_start(void) {
     if (!rc.configured)
         return;
+    finish_close(0, NULL);
     rc.wanted = true;
     if (rc.fd < 0 && !rc.retry_timer)
         start_connect();
@@ -877,6 +1149,8 @@ void rtsp_client_start(void) {
 
 void rtsp_client_stop(void) {
     rc.wanted = false;
+    if (rc.fd >= 0)
+        finish_close(0, NULL);
     if (rc.retry_timer) {
         HAPPlatformTimerDeregister(rc.retry_timer);
         rc.retry_timer = 0;
@@ -891,14 +1165,14 @@ void rtsp_client_stop(void) {
                          uri, ++rc.cseq, auth, rc.session);
         HAPRawBufferZero(auth, sizeof auth);
         if (n > 0 && (size_t)n < sizeof msg) {
-            (void)send(rc.fd, msg, (size_t)n, MSG_DONTWAIT);
-            (void)shutdown(rc.fd, SHUT_WR);
-            // Drain unread incoming RTP bytes non-blockingly so Linux close() sends FIN, not RST.
-            uint8_t drain[1024];
-            for (int i = 0; i < 64; ++i) {
-                if (recv(rc.fd, drain, sizeof drain, MSG_DONTWAIT) <= 0)
-                    break;
+            if (send(rc.fd, msg, (size_t)n, MSG_DONTWAIT) == n &&
+                shutdown(rc.fd, SHUT_WR) == 0 &&
+                HAPPlatformTimerRegister(&rc.finish_timer, HAPPlatformClockGetCurrent() + 75,
+                                         finish_close, NULL) == kHAPError_None) {
+                rc.finish_fd = rc.fd;
+                rc.fd = -1;
             }
+            HAPRawBufferZero(msg, sizeof msg);
         }
     }
     close_socket();
@@ -906,8 +1180,10 @@ void rtsp_client_stop(void) {
 
 void rtsp_client_shutdown(void) {
     rtsp_client_stop();
+    finish_close(0, NULL);
     HAPRawBufferZero(&rc, sizeof rc);
     rc.fd = -1;
+    rc.finish_fd = -1;
 }
 
 bool rtsp_client_speaker_ready(void) {
@@ -922,4 +1198,23 @@ bool rtsp_client_send_speaker(const uint8_t *frame, size_t len) {
     if (!rtsp_client_speaker_ready() || !frame || len < 4 || frame[0] != '$')
         return false;
     return tx_append(frame, len);
+}
+
+void rtsp_client_take_stats(rtsp_client_stats_t *out) {
+    if (out) {
+        out->cb_max_ms = rc.cb_max_ms;
+        out->cb_over8 = rc.cb_over8;
+        out->cb_gt15 = rc.cb_gt15;
+        out->cb_gt40 = rc.cb_gt40;
+        out->cb_yields = rc.cb_yields;
+        out->cb_turns = rc.cb_turns;
+        out->rx_buf_max = rc.rx_buf_max;
+    }
+    rc.cb_max_ms = 0;
+    rc.cb_over8 = 0;
+    rc.cb_gt15 = 0;
+    rc.cb_gt40 = 0;
+    rc.cb_yields = 0;
+    rc.cb_turns = 0;
+    rc.rx_buf_max = 0;
 }

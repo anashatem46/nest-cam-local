@@ -97,6 +97,17 @@ function parseAnnexB(buf) {
     return nals;
 }
 const fixtureNals = parseAnnexB(h264Fixture);
+// Optional 1080p comparison. The offline driver supplies one AUD per frame.
+const qualityDir = process.env.NEST_QUALITY_DIR;
+const qualityMode = process.env.NEST_QUALITY_MODE;
+const select1080 = qualityDir && qualityMode !== 'baseline';
+if (qualityDir) {
+    assert(['baseline', 'full', 'half'].includes(qualityMode));
+    const nals = parseAnnexB(fs.readFileSync(path.join(qualityDir, 'input.h264')));
+    assert.equal(nals.filter(n => (n.data[0] & 31) === 9).length, 360);
+    nals.forEach((n, i) => { n.isLast = !nals[i+1] || (nals[i+1].data[0] & 31) === 9; });
+    fixtureNals.splice(0, fixtureNals.length, ...nals);
+}
 
 function ulawToPcm16(u) {
     u = (~u) & 0xff;
@@ -258,6 +269,7 @@ function createBackchannelRtspServer(user, pass) {
                     if (playing && setupSpeaker && ch === speakerChan) {
                         if (rtp.length === 172 && (rtp[0] >> 6) === 2 && (rtp[1] & 0x7f) === 0) {
                             stats.speakerFrames.push({
+                                at: performance.now(),
                                 marker: (rtp[1] & 0x80) !== 0,
                                 seq: rtp.readUInt16BE(2),
                                 ts: rtp.readUInt32BE(4),
@@ -349,9 +361,24 @@ function createBackchannelRtspServer(user, pass) {
                     sock.write(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=${ch}\r\nSession: ${session}\r\n\r\n`);
                 } else if (method === 'PLAY') {
                     stats.plays++;
+                    const hkHdr = lines.find((l) => l.toLowerCase().startsWith('x-homekit-bitrate:'));
+                    const modeHdr = lines.find((l) => l.toLowerCase().startsWith('x-homekit-mode:'));
+                    if (hkHdr) {
+                        if (!stats.hkBitrateHints) stats.hkBitrateHints = [];
+                        stats.hkBitrateHints.push(parseInt(hkHdr.split(':')[1].trim(), 10));
+                    }
+                    if (modeHdr) {
+                        if (!stats.hkModeHints) stats.hkModeHints = [];
+                        stats.hkModeHints.push({
+                            method: 'PLAY',
+                            vbr: hkHdr ? parseInt(hkHdr.split(':')[1].trim(), 10) : 0,
+                            mode: modeHdr.split(':')[1].trim(),
+                        });
+                    }
                     playing = true;
                     sock.write(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nSession: ${session}\r\nRange: npt=0.000-\r\n\r\n`);
                     vTimer = setInterval(() => {
+                        if (qualityDir && vTs >= 90000 + 360 * 3000) return;
                         while (true) {
                             const nal = fixtureNals[nalIdx];
                             nalIdx = (nalIdx + 1) % fixtureNals.length;
@@ -359,7 +386,7 @@ function createBackchannelRtspServer(user, pass) {
                             if (nal.isLast) break;
                         }
                         vTs = (vTs + 3000) >>> 0;
-                    }, 33);
+                    }, process.env.NEST_RECONNECT_STRESS ? 2 : 33);
                     if (setupAudio) {
                         aTimer = setInterval(() => {
                             const pcm = makePcmuFrame(aOff);
@@ -375,6 +402,22 @@ function createBackchannelRtspServer(user, pass) {
                             sendInterleaved(2, pkt);
                         }, 20);
                     }
+                } else if (method === 'SET_PARAMETER') {
+                    const hkHdr = lines.find((l) => l.toLowerCase().startsWith('x-homekit-bitrate:'));
+                    const modeHdr = lines.find((l) => l.toLowerCase().startsWith('x-homekit-mode:'));
+                    if (hkHdr) {
+                        if (!stats.hkBitrateHints) stats.hkBitrateHints = [];
+                        stats.hkBitrateHints.push(parseInt(hkHdr.split(':')[1].trim(), 10));
+                    }
+                    if (modeHdr) {
+                        if (!stats.hkModeHints) stats.hkModeHints = [];
+                        stats.hkModeHints.push({
+                            method: 'SET_PARAMETER',
+                            vbr: hkHdr ? parseInt(hkHdr.split(':')[1].trim(), 10) : 0,
+                            mode: modeHdr.split(':')[1].trim(),
+                        });
+                    }
+                    sock.write(`RTSP/1.0 200 OK\r\nCSeq: ${cseq}\r\nSession: ${session}\r\n\r\n`);
                 } else if (method === 'TEARDOWN') {
                     stats.teardowns++;
                     playing = false;
@@ -472,7 +515,7 @@ async function discover() {
     } finally { sock.close(); }
 }
 
-async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCode = 1) {
+async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCode = 1, videoOpts = null) {
     const sid = crypto.randomBytes(16);
     const vSock = dgram.createSocket('udp4');
     const aSock = dgram.createSocket('udp4');
@@ -504,7 +547,13 @@ async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCod
     const micPayloads = [];
     const micTimesMs = [];
     const expectedTick = (sampleRateCode === 2 ? 480 : 320) * (ptime === 60 ? 3 : 1);
-    vSock.on('message', (m) => { if (m[1] < 192 || m[1] > 223) { srtpUnprotect(accVKeys, m); vPkts++; } });
+    const received = [];
+    vSock.on('message', (m) => {
+        if (m[1] >= 192 && m[1] <= 223) return;
+        const p = srtpUnprotect(accVKeys, m);
+        if (qualityDir) received.push({ ...p, marker: !!(m[1] & 128), time: performance.now() });
+        vPkts++;
+    });
     aSock.on('message', (m) => {
         if (m[1] < 192 || m[1] > 223) {
             const r = srtpUnprotect(accAKeys, m);
@@ -522,16 +571,37 @@ async function startStream(client, setupIid, selIid, suite, ptime, sampleRateCod
         }
     });
 
+    const dimensions = videoOpts && videoOpts.width
+        ? [[0x03, tlvEncode([[1, u16le(videoOpts.width)], [2, u16le(videoOpts.height)], [3, u8(videoOpts.fps || 30)]])]]
+        : (select1080 ? [[0x03, tlvEncode([[1, u16le(1920)], [2, u16le(1080)], [3, u8(30)]])]] : []);
+    const reqVbr = (videoOpts && videoOpts.vbr) ? videoOpts.vbr : 300;
     const startSel = tlvEncode([
         [0x01, tlvEncode([[0x01, sid], [0x02, u8(1)]])],
-        [0x02, tlvEncode([[0x04, tlvEncode([[0x01, u8(99)], [0x02, u32le(0x1122)], [0x03, u16le(300)], [0x04, f32le(0.5)], [0x05, u16le(1378)]])]])],
+        [0x02, tlvEncode([...dimensions, [0x04, tlvEncode([[0x01, u8(99)], [0x02, u32le(0x1122)], [0x03, u16le(reqVbr)], [0x04, f32le(0.5)], [0x05, u16le(1378)]])]])],
         [0x03, tlvEncode([[0x01, u8(3)], [0x02, tlvEncode([[0x01, u8(1)], [0x02, u8(0)], [0x03, u8(sampleRateCode)], [0x04, u8(ptime)]])], [0x03, tlvEncode([[0x01, u8(110)], [0x02, u32le(0x3344)], [0x03, u16le(24)], [0x04, f32le(0.5)]])]])],
     ]).toString('base64');
     await client.setCharacteristics({ [`1.${selIid}`]: startSel });
 
     return {
-        sid, vSock, aSock, accAudioPort, ctrlAKeys, micPayloads, micTimesMs,
+        sid, vSock, aSock, accAudioPort, ctrlAKeys, micPayloads, micTimesMs, received,
         counts: () => ({ vPkts, aPkts }),
+        reconfigure: async ({ width = 0, height = 0, fps = 0, vbr = 0 }) => {
+            const vParts = [];
+            if (width && height) {
+                const aParts = [[1, u16le(width)], [2, u16le(height)]];
+                if (fps) aParts.push([3, u8(fps)]);
+                vParts.push([0x03, tlvEncode(aParts)]);
+            }
+            if (vbr) {
+                // Omit Max MTU (0x05) & PT (0x01) just like real Apple Home RECONFIGURE
+                vParts.push([0x04, tlvEncode([[0x03, u16le(vbr)], [0x04, f32le(0.5)]])]);
+            }
+            const recSel = tlvEncode([
+                [0x01, tlvEncode([[0x01, sid], [0x02, u8(4)]])],
+                [0x02, tlvEncode(vParts)],
+            ]).toString('base64');
+            await client.setCharacteristics({ [`1.${selIid}`]: recSel });
+        },
         stop: async () => {
             const endSel = tlvEncode([[0x01, tlvEncode([[0x01, sid], [0x02, u8(0)]])]]).toString('base64');
             await client.setCharacteristics({ [`1.${selIid}`]: endSel });
@@ -553,7 +623,9 @@ async function test() {
     fs.writeFileSync(rtspConf, `host=127.0.0.1\nport=${rtspPort}\npath=/stream1\nuser=${user}\npass=${pass}\n`, { mode: 0o600 });
     fs.chmodSync(rtspConf, 0o600);
 
-    proc = spawn(runCmd, runArgs([home, ip, '--enroll', '--rtsp', rtspConf]), { stdio: ['ignore', 'ignore', 'pipe'] });
+    const flags = select1080 ? ['--burst-talk', '--rtsp-1080p'] : [];
+    if (qualityDir && qualityMode === 'half') flags.push('--half-duplex-talk');
+    proc = spawn(runCmd, runArgs([home, ip, '--enroll', '--rtsp', rtspConf, ...flags]), { stdio: ['ignore', 'ignore', 'pipe'] });
     exited = once(proc, 'exit');
     let stderrBuf = '';
     proc.stderr.on('data', (d) => { stderrBuf += String(d); });
@@ -587,6 +659,10 @@ async function test() {
         assert.equal(Boolean(s.primary), false, 'CameraRTPStreamManagement must not be marked primary=true');
         const setupChar = s.characteristics.find((c) => normType(c.type) === '118');
         assert.equal(setupChar.value, '', 'SetupEndpoints initial value in /accessories must be empty');
+        const cfg = s.characteristics.find(c => normType(c.type) === '114');
+        const attr = tlvMap(tlvMap(tlvMap(Buffer.from(cfg.value, 'base64')).get(1)).get(3));
+        assert.deepEqual([attr.get(1).readUInt16LE(), attr.get(2).readUInt16LE(), attr.get(3)[0]],
+            select1080 ? [1920,1080,30] : [1280,720,30]);
         const audioCfgChar = s.characteristics.find((c) => normType(c.type) === '115');
         const audioTop = tlvMap(Buffer.from(audioCfgChar.value, 'base64'));
         const codecCfg = tlvMap(audioTop.get(0x01));
@@ -616,6 +692,106 @@ async function test() {
     assert.equal(Boolean(initVals[2].value), false, 'Speaker.Mute must default to false');
     assert.equal(Number(initVals[3].value), 100, 'Speaker.Volume must default to 100');
     console.log('HAP /accessories verified (ascending IIDs, primary=false, 1B Opus 16+24kHz, empty SetupEndpoints, Mic+Speaker Mute/Volume)');
+
+    if (qualityDir) {
+        const s = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20, 2);
+        const cues = JSON.parse(fs.readFileSync(path.join(qualityDir, 'input.json'))).map(p => Buffer.from(p, 'hex'));
+        const cases = JSON.parse(fs.readFileSync(path.join(qualityDir, 'cases.json')));
+        let seq = 1;
+        function send(payload) {
+            const pkt = srtpProtect(s.ctrlAKeys, 110, seq, seq * 480, 0x77770001, payload);
+            s.aSock.send(pkt, s.accAudioPort, ip);
+            seq++;
+        }
+        await delay(6000);
+        const pre = s.counts().aPkts;
+        assert(pre > 100);
+        const realGaps = [];
+        let cursor = 0;
+        for (const [gap, count] of cases) {
+            for (let i = 0; i < 12; i++) {
+                await delay(20);
+                send(cues[cursor++]);
+            }
+            const start = performance.now();
+            await delay(gap);
+            realGaps.push(Math.round(performance.now() - start));
+            for (let i = 0; i < count; i++) send(cues[cursor++]);
+        }
+        await delay(650);
+        const during = s.counts().aPkts - pre;
+        if (qualityMode === 'half') assert(during <= 5, 'mic reopened inside Talk gap');
+        else assert(during > 150);
+        await delay(1400);
+        for (let i = 0; i < 50 && s.received.filter(p => p.marker).length < 360; i++) await delay(50);
+        assert(s.counts().aPkts - pre - during >= 12);
+        await s.stop();
+        await delay(250);
+        await client.close();
+        proc.kill('SIGTERM');
+        assert.deepEqual(await exited, [0, null]);
+        assert.equal(mock.stats.activeSockets, 0);
+        assert.equal(mock.stats.invalidSpeakerFrames, 0);
+        const speaker = mock.stats.speakerFrames;
+        for (let i = 1; i < speaker.length; i++) {
+            assert.equal((speaker[i].seq - speaker[i-1].seq) & 65535, 1);
+            assert.equal((speaker[i].ts - speaker[i-1].ts) >>> 0, 160);
+        }
+        console.log('gap_ms=' + realGaps + ' speaker_frames=' + speaker.length + ' mic_packets=' + during);
+        for (const line of stderrBuf.split('\n'))
+            if (/^\[hap\] (talk-rx|talkback-ring|talkback\(|video-window)/.test(line)) console.log(line);
+        if (qualityMode !== 'baseline') {
+            assert.match(stderrBuf, /video-request .*requested=1920x1080 fps=30/);
+            assert.match(stderrBuf, /talk-rx.*gaps=4.*joins=[1-9]/);
+            assert.match(stderrBuf, /talkback-ring.*ovf=0.*stale=0.*burst=[1-4]\)/);
+            assert.match(stderrBuf, /talkback\(.*rx=225 dec=225 plc=0 .*drop=0 auth_err=0 dec_err=0 .*hyb=225 /);
+            assert(speaker.length >= 145);
+        }
+        fs.writeFileSync(path.join(qualityDir, 'speaker.ulaw'), Buffer.concat(speaker.map(f => f.pcmu)));
+        fs.writeFileSync(path.join(qualityDir, 'times.json'), JSON.stringify(speaker.map(f => f.at - speaker[0].at)));
+        const packets = s.received;
+        let frames = 0;
+        const out = [];
+        for (const [i, pkt] of packets.entries()) {
+            if (i) assert.equal((pkt.seq - packets[i-1].seq) & 65535, 1, 'receiver sequence gap');
+            assert.equal(pkt.ts, 90000 + frames * 3000, 'unexpected frame timestamp');
+            const p = pkt.payload;
+            if ((p[0] & 31) === 28) {
+                if (p[1] & 128) out.push(Buffer.from([0,0,0,1,(p[0] & 224) | (p[1] & 31)]));
+                out.push(p.subarray(2));
+            } else out.push(Buffer.from([0,0,0,1]), p);
+            if (pkt.marker) frames++;
+        }
+        assert.equal(frames, 360);
+        fs.writeFileSync(path.join(qualityDir, 'received.h264'), Buffer.concat(out));
+        for (const [from, to] of [[0,90],[90,180],[180,360]]) {
+            const pkts = packets.filter(p => p.ts >= 90000+from*3000 && p.ts < 90000+to*3000);
+            const dur = pkts.at(-1).time - pkts[0].time + 1000/30;
+            console.log('receiver frames=' + (to-from) + ' fps=' + ((to-from)*1000/dur).toFixed(2)
+                + ' payload_kbps=' + Math.round(pkts.reduce((n,p) => n + p.payload.length*8, 0)/dur));
+        }
+        rtspServer.close();
+        return;
+    }
+
+    if (process.env.NEST_RECONNECT_STRESS) {
+        for (let i=0; i<30; i++) {
+            const stream = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20);
+            for (let j=0; j<100 && !stream.counts().vPkts; j++) await delay(10);
+            assert(stream.counts().vPkts > 0);
+            await delay(i % 34);
+            await stream.stop();
+            for (let j=0; j<50 && mock.stats.activeSockets; j++) await delay(10);
+            assert.equal(mock.stats.activeSockets, 0);
+        }
+        console.log('Repeated stops:', mock.stats.teardowns, 'of', mock.stats.plays);
+        assert.equal(mock.stats.teardowns, 30);
+        await client.close();
+        proc.kill('SIGTERM');
+        assert.deepEqual(await exited, [0, null]);
+        rtspServer.close();
+        return;
+    }
 
     // 2. Round 1: AES-128-CM-HMAC-SHA1-80, 20ms Opus frames + Mute + Volume + Forged SRTP + Exclusivity
     const s0 = await startStream(client, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20);
@@ -890,8 +1066,147 @@ async function test() {
     await clientHd.close();
     proc.kill('SIGTERM');
     assert.deepEqual(await exited, [0, null]);
+
+    // 7. Round 6: Verify opt-in --audio-16k-only advertises ONLY 16 kHz Opus (0x01) and streams cleanly
+    proc = spawn(runCmd, runArgs([home, ip, '--rtsp', rtspConf, '--audio-16k-only']), { stdio: ['ignore', 'ignore', 'pipe'] });
+    exited = once(proc, 'exit');
+    let stderr16 = '';
+    proc.stderr.on('data', (d) => { stderr16 += String(d); });
+    const first16 = await Promise.race([once(proc.stderr, 'data'), exited]);
+    assert.match(String(first16[0]), /Native HAP TCP 51930/);
+    if (process.env.NEST_MEASURE)
+        proc.stderr.pipe(process.stderr, { end: false });
+    const client16 = new HttpClient(id, ip, port, keys, { usePersistentConnections: true });
+    const acc16 = await client16.getAccessories();
+    const camSvcs16 = acc16.accessories[0].services.filter((s) => normType(s.type) === '110');
+    for (const svc of camSvcs16) {
+        const supAud = svc.characteristics.find((c) => normType(c.type) === '115');
+        const audBuf = Buffer.from(supAud.value, 'base64');
+        const cfg = tlvMap(tlvMap(audBuf).get(0x01));
+        const paramsBuf = cfg.get(0x02);
+        const srs = [];
+        for (let off = 0; off + 2 <= paramsBuf.length;) {
+            const t = paramsBuf[off], l = paramsBuf[off + 1];
+            if (t === 0x03 && l === 1) srs.push(paramsBuf[off + 2]);
+            off += 2 + l;
+        }
+        assert.deepEqual(srs, [1], `Expected 16kHz-only [1] under --audio-16k-only, got ${JSON.stringify(srs)}`);
+    }
+    const s16Only = await startStream(client16, iidOf(camSvcs16[0], '118'), iidOf(camSvcs16[0], '117'), 0, 20, 1);
+    await delay(250);
+    const spkBefore16 = mock.stats.speakerFrames.length;
+    let seq16 = 700, ts16 = 6400;
+    for (let i = 0; i < 15; i++) {
+        const pkt = srtpProtect(s16Only.ctrlAKeys, 110, seq16++, ts16, 0xeeee0001, opusFrames[i % opusFrames.length]);
+        ts16 = (ts16 + 320) >>> 0;
+        s16Only.aSock.send(pkt, s16Only.accAudioPort, ip);
+        await delay(20);
+    }
+    await delay(250);
+    assert(mock.stats.speakerFrames.length - spkBefore16 >= 13, 'Expected paced 16kHz speaker frames under --audio-16k-only');
+    await s16Only.stop();
+    await delay(300);
+    await client16.close();
+    proc.kill('SIGTERM');
+    assert.deepEqual(await exited, [0, null]);
+    assert.match(stderr16, /\[hap\] stream start: .*vbr=300 .*sr=16000 .*a16k=1/,
+        'Expected vbr=300 and a16k=1 in stream start log');
+    assert.match(stderr16, /\[hap\] talkback\(release\): .*ok=\d+\(real=\d+ plc=\d+\)/,
+        'Expected separated ok(real/plc) delivery stats in talkback summary');
+    assert.match(stderr16, /\[hap\] talkback-diag\(release\): .*rst\(tot=\d+ start=\d+ seq=\d+ ts=\d+\)/,
+        'Expected talkback-diag with reset reasons');
+    assert.match(stderr16, /\[hap\] talkback-ring\(release\): occ\(max=\d+\) lat\(avg=\d+ms peak=\d+ms\) unf=\d+ ovf=\d+\(r=\d+ p=\d+\) stale=\d+\(r=\d+ p=\d+\)/,
+        'Expected talkback-ring latency/occupancy and separated real/plc drop summary');
+    assert(mock.stats.hkBitrateHints && mock.stats.hkBitrateHints.includes(300),
+        `Expected loopback X-HomeKit-Bitrate: 300 hint on PLAY, got ${JSON.stringify(mock.stats.hkBitrateHints)}`);
+    console.log('Optional --audio-16k-only + vbr/diag/ring/X-HomeKit-Bitrate telemetry verified (16kHz-only [1], vbr=300, a16k=1)');
+
+    // Two identical-looking dequeue stalls, one before socket ingress and one
+    // inside our own disposable loopback child. Never signal an external PID.
+    proc = spawn(runCmd, runArgs([home, ip, '--rtsp', rtspConf, '--burst-talk']), { stdio: ['ignore','ignore','pipe'] });
+    exited = once(proc, 'exit');
+    let timing = '';
+    proc.stderr.on('data', d => { timing += String(d); });
+    await Promise.race([once(proc.stderr, 'data'), exited]);
+    const diag = new HttpClient(id, ip, port, keys, { usePersistentConnections: true });
+    const sd = await startStream(diag, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20, 2);
+    await delay(350);
+    let seqD = 1;
+    async function paced(n) {
+        for (let i=0; i<n; ++i) {
+            sd.aSock.send(srtpProtect(sd.ctrlAKeys, 110, seqD, 480*seqD, 0x77770001, opusFrames[i]), sd.accAudioPort, ip);
+            seqD++;
+            await delay(20);
+        }
+    }
+    await paced(10);
+    await delay(660);
+    await paced(10);
+    assert(proc.kill('SIGSTOP'));
+    try { await paced(33); } finally { proc.kill('SIGCONT'); }
+    await delay(850);
+    await sd.stop();
+    await delay(250);
+    await diag.close();
+    proc.kill('SIGTERM');
+    assert.deepEqual(await exited, [0, null]);
+    const report = timing.split('\n').find(line => line.startsWith('[hap] talk-rx('));
+    assert(report);
+    console.log(report);
+    assert.match(report, /gaps=2.*beat_late=[4-9]\d\dms/);
+    if (!runner.length) {
+        assert.match(report, /stamp=1 samples=53 missing=0 .*queue=[5-9]\d\dms .*pre=1 queued=1 mixed=0 unknown=0/);
+    }
+    assert.equal(mock.stats.activeSockets, 0);
+
+    // Explicit HAP session-state & SPS resolution test (Preview -> HD Live -> bitrate-only constrained -> lowres -> upward Live)
+    mock.stats.hkModeHints = [];
+    proc = spawn(runCmd, runArgs([home, ip, '--rtsp', rtspConf, '--rtsp-1080p', '--burst-talk']), { stdio: ['ignore', 'ignore', 'pipe'] });
+    exited = once(proc, 'exit');
+    let modeLog = '';
+    proc.stderr.on('data', d => { modeLog += String(d); });
+    await Promise.race([once(proc.stderr, 'data'), exited]);
+    const mc = new HttpClient(id, ip, port, keys, { usePersistentConnections: true });
+    // 1) Initial Preview (640x360 @ 132 kbps)
+    const sp = await startStream(mc, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20, 2, { width: 640, height: 360, fps: 30, vbr: 132 });
+    await delay(300);
+    await sp.stop();
+    await delay(200);
+    // 2) Initial HD Live (1920x1080 @ 802 kbps) + bitrate-only RECONFIGURE (132) + res downgrade (640x360@132) + upward RECONFIGURE (1920x1080@802)
+    const sl = await startStream(mc, iidOf(camSvcs[0], '118'), iidOf(camSvcs[0], '117'), 0, 20, 2, { width: 1920, height: 1080, fps: 30, vbr: 802 });
+    await delay(300);
+    await sl.reconfigure({ vbr: 132 }); // bitrate-only (omits 0x03 & MTU) -> constrained, keeps 1920x1080
+    await delay(150);
+    await sl.reconfigure({ width: 640, height: 360, fps: 30, vbr: 132 }); // explicit res downgrade -> lowres
+    await delay(150);
+    await sl.reconfigure({ width: 1920, height: 1080, fps: 30, vbr: 802 }); // upward recovery -> live
+    await delay(150);
+    await sl.stop();
+    await delay(200);
+    await mc.close();
+    proc.kill('SIGTERM');
+    assert.deepEqual(await exited, [0, null]);
+    assert.deepEqual(mock.stats.hkModeHints, [
+        { method: 'PLAY', vbr: 132, mode: 'preview' },
+        { method: 'PLAY', vbr: 802, mode: 'live' },
+        { method: 'SET_PARAMETER', vbr: 132, mode: 'constrained' },
+        { method: 'SET_PARAMETER', vbr: 132, mode: 'lowres' },
+        { method: 'SET_PARAMETER', vbr: 802, mode: 'live' },
+    ], `Unexpected X-HomeKit-Mode sequence: ${JSON.stringify(mock.stats.hkModeHints)}`);
+    assert.match(modeLog, /\[hap\] video-sps svc=0 sps=640x360 requested=640x360 mode=preview/,
+        `Expected SPS resolution log for preview, got:\n${modeLog}`);
+    assert.match(modeLog, /\[hap\] video-sps svc=0 sps=640x360 requested=1920x1080 mode=live/,
+        `Expected SPS resolution log for live, got:\n${modeLog}`);
+    assert.match(modeLog, /\[hap\] video-sps svc=0 sps=640x360 requested=1920x1080 mode=constrained/,
+        `Expected post-reconfigure SPS resolution log for constrained, got:\n${modeLog}`);
+    assert.match(modeLog, /\[hap\] video-sps svc=0 sps=640x360 requested=640x360 mode=lowres/,
+        `Expected post-reconfigure SPS resolution log for lowres, got:\n${modeLog}`);
+    assert.match(modeLog, /\[hap\] reconfigure svc=0 requested=1920x1080 fps=30 hint=132 mode=constrained/,
+        `Expected bitrate-only reconfigure to preserve 1920x1080 & classify as constrained, got:\n${modeLog}`);
+    console.log('Explicit HAP session-state (preview/live/constrained/lowres/upward) + H.264 SPS logging verified');
+
     rtspServer.close();
-    console.log('ALL native HomeKit two-way audio (Speaker/SRTP/Opus 16+24kHz 20+60ms/RTSP track3 + half-duplex) checks passed');
+    console.log('ALL native HomeKit two-way audio (Speaker/SRTP/Opus 16+24kHz 20+60ms/RTSP track3 + half-duplex + 16k-only) checks passed');
 }
 
 const timeout = setTimeout(() => { console.error('Talkback test timeout'); process.exit(1); }, runner.length ? 180000 : 45000);
